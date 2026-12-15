@@ -627,12 +627,28 @@ class MainWindow(TemplateBaseClass):
         d.timedout=True # so the rest of updateplot doesn't draw/save stale data
         self.ui.runButton.setChecked(False)
         self.ui.statusBar.showMessage("Acquisition stopped (see console for the error)")
+        if self.exitonerror: self.quitwitherror()
+
+    exitonerror = False # set by -exitonerror or -script: unattended runs quit with exit code 1 when acquisition fails
+    def quitwitherror(self):
+        # Quit with exit code 1, so a supervisor (like haasoscope_handler.py) sees the failure, power-cycles the board
+        # and starts again, instead of waiting forever on a window with acquisition stopped.
+        print("Quitting with exit code 1 after the error (-exitonerror or -script)")
+        if self.savetofile:
+            try: self.outf.close() # so the record file is complete
+            except Exception: traceback.print_exc()
+            self.savetofile = False
+        tb = globals().get("trigboard") # (may not have been made yet)
+        for cleanup in ([tb.cleanup] if trigboardport!="" and tb is not None else []) + [d.cleanup]:
+            try: cleanup()
+            except Exception: traceback.print_exc()
+        QtCore.QTimer.singleShot(0, lambda: QtWidgets.QApplication.exit(1)) # (queued, so it also works before app.exec_() runs)
 
     decodelabels = []
     firstpersist = True # default so the persist-draw path never reads it unset
-    _busy = False # reentrancy guard: app.processEvents() can re-fire the timers mid-update
+    _busy = False # reentrancy guard, in case anything processes events mid-update (e.g. a script or a dialog)
     def updateplot(self):
-        if self._busy: return # don't let processEvents() re-enter while we're mid-update
+        if self._busy: return # don't re-enter while we're mid-update
         self._busy = True
         try:
             self._updateplot()
@@ -677,14 +693,16 @@ class MainWindow(TemplateBaseClass):
                 self.persistui.ui.plot.addItem(self.image1)
                 self.persistui.ui.plot.setTitle("Persist plot of channel "+str(d.recorddatachan))
                 self.cmap = pg.colormap.get('CET-D8')
+                try: self.bar = pg.ColorBarItem(interactive=False, colorMap=self.cmap) # pyqtgraph >=0.13
+                except TypeError: self.bar = pg.ColorBarItem(interactive=False, cmap=self.cmap) # older pyqtgraph
+                self.bar.setImageItem(self.image1) # (made once: making one per frame takes ~12 ms)
                 self.firstpersist=False
             else:
                 self.image1.setImage(image=d.recorded2d,opacity=0.5)
             self.image1.setRect(QtCore.QRectF(d.min_x,d.min_y,d.max_x-d.min_x,d.max_y-d.min_y))
             self.persistui.ui.plot.setLabel('bottom', d.xlabel)
             barmax = np.max(d.recorded2d) if d.recorded2d.size else 1 # np.max raises on an empty array
-            self.bar = pg.ColorBarItem(interactive=False, values= (0, barmax), cmap=self.cmap)
-            self.bar.setImageItem(self.image1)
+            self.bar.setLevels((0, barmax)) # (setImage above re-scaled the image's levels to its own range)
             if not self.persistui.isVisible(): # closed the fft window
                 d.recorddata = False
                 self.ui.persistCheck.setCheckState(QtCore.Qt.Unchecked)
@@ -716,7 +734,8 @@ class MainWindow(TemplateBaseClass):
             s = np.clip(dt*3., 0, 1)
             self.fps = self.fps * (1-s) + (1.0/dt) * s
         self.ui.plot.setTitle('%0.2f fps' % self.fps)
-        app.processEvents()
+        # (no app.processEvents() here: the 0 ms timer already goes back to the event loop after every frame, and
+        # processing events in here, with _busy set, made the once-a-second drawtext timer return without doing anything)
 
     oldxscale=0
     def dosavetofile(self):
@@ -803,11 +822,11 @@ class MainWindow(TemplateBaseClass):
             self.ui.textBrowser.setText(d.chantext())
             self.ui.textBrowser.append("trigger threshold: " + str(round(self.hline,3)))
             if trigboardport!="" and trigboard.extclock:
-                delaycounters = trigboard.get_delaycounters()
+                delaycounters = trigboard.get_delaycounters() # None after a short read
                 self.ui.textBrowser.append("delay counters: "+str(delaycounters))
                 self.ui.textBrowser.append(trigboard.get_histos())
                 for b in range(HaasoscopeLibQt.num_board):
-                    if b<len(delaycounters) and not delaycounters[b]:
+                    if delaycounters is not None and b<len(delaycounters) and not delaycounters[b]:
                         d.increment_clk_phase(b,30) # increment clk of that board by 30*100ps=3ns
         except Exception:
             traceback.print_exc() # a hiccup here shouldn't kill the once-a-second timer
@@ -866,6 +885,10 @@ if __name__ == '__main__':
             elif a[1:7] == "script": #eg: -scriptmysetup.py will run those commands after setup
                 script = str(a[7:])
                 print("script set to", script)
+                MainWindow.exitonerror = True # a scripted run is unattended: quit with an error code if acquisition fails
+            elif a[1:] == "exitonerror":
+                MainWindow.exitonerror = True
+                print("will quit with exit code 1 if acquisition fails")
             elif a[1] == "s" and a[2]!="r":
                 d.serialdelaytimerwait = int(a[2:])
                 d.adaptiveserialdelay = False # set by hand: keep it
@@ -879,7 +902,7 @@ if __name__ == '__main__':
 
     if d.domt and not d.dofastusb:
         print("mt option is only for fastusb - exiting!")
-        sys.exit()
+        sys.exit(1)
 
     print("Python version", sys.version)
     app = QtWidgets.QApplication.instance()
@@ -902,13 +925,13 @@ if __name__ == '__main__':
             trigboard = HaasoscopeTrigLibQt.HaasoscopeTrig(trigboardport)
             if not trigboard.get_firmware_version():
                 print("couldn't get trigboard firmware version - exiting!")
-                sys.exit()
+                sys.exit(1)
             trigboard.setrngseed()
             trigboard.set_prescale(1.0)
         if not d.init():
             print("Exiting now - failed init!")
             d.cleanup()
-            sys.exit()
+            sys.exit(1)
         win.launch()
         win.triggerposchanged(128)  # center the trigger
 
@@ -918,7 +941,10 @@ if __name__ == '__main__':
 
         win.dostartstop()
     except SerialException:
-        print("serial com failed!")
+        print("serial com failed! - exiting")
+        try: d.cleanup()
+        except Exception: pass
+        sys.exit(1) # rather than leave a half set-up window open
 
     if standalone:
         rv=app.exec_()

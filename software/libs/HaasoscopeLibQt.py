@@ -87,6 +87,7 @@ class Haasoscope():
         # plus an accumulating read (read_serial_exact), so no throttling is needed.
         self.brate = 1500000 #serial baud rate #1500000 #115200 #921600
         self.sertimeout = 0.25+self.num_bytes*8*11.0/self.brate #time to wait for serial response #3.0, 0.25+self.num_bytes*8*11.0/self.brate, or None
+        self.boarddeaf = {} # {board: time until which it may ignore commands}, for event requests that got no event back (see waitforboardidle)
         self.clkrate=125.0 # ADC sample rate in MHz
         self.serport="" # the name of the serial port on your computer, connected to Haasoscope, like /dev/ttyUSB0 or COM8, leave blank to detect automatically!
         self.trigserport=''
@@ -536,6 +537,7 @@ class Haasoscope():
             if self.dofastusb and self.minfirmwareversion<=17:
                 print("Need firmware >17 for fastusb! Exiting!")
                 sys.exit(-17)
+            self.waitforboardidle() # so the board hears the toggle
             self.dousb = not self.dousb
             self.ser.write(bytearray([137]))
             print("dousb toggled to",self.dousb,"and dofastusb is",self.dofastusb,"and dousbparallel is",self.dousbparallel)
@@ -560,8 +562,7 @@ class Haasoscope():
         print("no board data over USB2 (is there a USB2 hat on the board?) - using serial readout instead")
         if self.minfirmwareversion<24:
             print("WARNING: firmware <24 hangs waiting for a missing USB2 hat - power cycle the board if it stops responding")
-        time.sleep(0.25) # let the board's USB2 write time out (firmware >=24) so it is listening for commands again
-        self.toggledousb() # sends 137, so the board sends its events over serial again
+        self.toggledousb() # sends 137 (once the board's USB2 write has timed out, firmware >=24), so the board sends its events over serial again
         self.closeusbports()
 
     def closeusbports(self): # close the non-fastusb USB2 serial ports, which openusbports() can reopen later
@@ -879,7 +880,7 @@ class Haasoscope():
         for board in range(0,num_board):
             self.storecalibforboard(board)
     def storecalibforboard(self,board):
-        sc = board*num_chan_per_board
+        sc = (num_board-1-board)*num_chan_per_board # board's channels (boards are numbered from the right, channels from the left)
         print("storing calibrations for board",board,", channels",sc,"-",sc+4)
         c = dict(
             boardID=self.uniqueID[board],
@@ -904,7 +905,7 @@ class Haasoscope():
         for board in range(0,num_board):
             self.readcalibforboard(board)
     def readcalibforboard(self,board):
-        sc = board*num_chan_per_board
+        sc = (num_board-1-board)*num_chan_per_board # board's channels, as in storecalibforboard
         if len(self.uniqueID)<=board:
             print("failed to get board ID for board",board)
             self.setdacvalues(sc) #will load in defaults
@@ -1380,6 +1381,16 @@ class Haasoscope():
         if len(self.usbser)<num_board:
             print("There are only",len(self.usbser),"USB2 connections but",num_board,"boards requested!")
             return False
+        wasrolling = self.rollingtrigger
+        if not wasrolling: self.tellrolltrig(True) # the probe needs an event from each board: roll the trigger meanwhile
+        try:
+            return self.probeusbsermap()
+        finally:
+            if not wasrolling:
+                self.waitforboardidle() # (after a failed probe the board may still be sending to a missing hat)
+                self.tellrolltrig(False)
+
+    def probeusbsermap(self): # (part of makeusbsermap)
         if self.dofastusb: padding = self.fastusbpadding
         else: padding = 0
         if len(self.usbser)>0:
@@ -1393,10 +1404,12 @@ class Haasoscope():
                     self.ser.write(bytearray([51,bn]))
                 else:
                     self.ser.write(bytearray([10+bn]))
+                self.requesttime = time.time()
                 foundit=False
                 time.sleep(0.25) #wait for an event to happen, which should be 0.2s (5 Hz rolling trigger)
                 for usb in range(len(self.usbser)):
                     if not usb in foundusbs: # it's not already known that this usb connection is assigned to a board
+                        rslt = b""
                         try:
                             #print(time.time() - self.oldtime, "trying usb", usb)
                             bwant = self.num_bytes+padding*num_chan_per_board
@@ -1407,7 +1420,8 @@ class Haasoscope():
                             traceback.print_exc()
                         except Exception as e:
                             print(type(e).__name__, "Error reading from USB2", usb)
-                            return
+                            self.boarddeaf[bn] = self.requesttime + self.boardwaitlimit()
+                            return False
                         print(time.time() - self.oldtime,"   DEBUG board",bn,"usb",usb,"wanted",bwant,"got",len(rslt),"bytes; first bytes:",bytes(rslt[:16]).hex() if len(rslt) else "")
                         if len(rslt)==self.num_bytes+padding*num_chan_per_board:
                             print(time.time() - self.oldtime,"   got the right nbytes for board",bn,"from usb",usb)
@@ -1429,6 +1443,7 @@ class Haasoscope():
                     #else: print("   already know what usb",usb,"is for")
                 if not foundit:
                     print("could not find usb2 connection for board",bn)
+                    self.boarddeaf[bn] = self.requesttime + self.boardwaitlimit() # it may still be sending to a missing hat
                     return False
             if not self.domt:
                 for usb in range(len(self.usbser)):
@@ -1509,6 +1524,29 @@ class Haasoscope():
     adaptlevel = 0 # index of the current one in adaptlevels
     adaptseen = None # {level index: retry rate seen there}
     adaptnwindows = 0
+    requesttime = 0. # when the last event request was sent
+
+    def boardwaitlimit(self):
+        # The longest a board ignores commands after an event request: it waits for a trigger (at most 2 s, or about
+        # 0.2 s with the rolling trigger), then sends the event (over USB2 with no hat attached, it gives up after 0.25 s).
+        nbytes = self.num_bytes*(1.25 if self.dologicanalyzer else 1.)
+        send = nbytes*11./self.brate + (nbytes/32.)*2e-6*self.serialdelaytimerwait + 0.3
+        return (0.5 if self.rollingtrigger else 2.05) + send
+
+    def waitforboardidle(self):
+        # A board ignores all commands while it waits for a trigger after an event request, so a command sent then is
+        # lost, and for a toggle (like 137 for USB2) the board and the host then disagree. If a request went unanswered,
+        # wait until the board must be listening again, and drop whatever it sent meanwhile.
+        if not self.boarddeaf: return
+        wait = max(self.boarddeaf.values()) - time.time()
+        if wait>0:
+            print("waiting",round(wait,1),"s for the board to stop waiting for a trigger")
+            time.sleep(wait)
+        self.boarddeaf = {}
+        self.drain_serial()
+        for p in self.usbser: # a late event may have gone out over USB2
+            try: p.reset_input_buffer()
+            except Exception: pass
 
     def read_serial_checked(self,board):
         # Read one event requested with 153 (and its logic analyzer bytes, if on), checking its sum, and
@@ -1523,6 +1561,7 @@ class Haasoscope():
                 self.nretries += 1
                 self.adaptretries += 1
                 self.ser.write(bytearray([153,board]))
+                self.requesttime = time.time()
                 if self.dolockin: self.getlockindata(board)
             r = self.read_serial_exact(n+2, self.serialidle)
             if len(r)==n+2 and (sum(r[:n]) & 0xffff) == (r[n] | (r[n+1]<<8)):
@@ -1570,6 +1609,7 @@ class Haasoscope():
                 self.ser.write(bytearray([51,board]))
             else:
                 self.ser.write(bytearray([10 + board]))
+            self.requesttime = time.time()
             if self.db: print(time.time()-self.oldtime,"asked for data from board",board)
             if self.dolockin: self.getlockindata(board)
         padding = 0
@@ -1644,8 +1684,10 @@ class Haasoscope():
             if self.dooversample[num_chan_per_board*(num_board-board-1)]: self.oversample(0,2)
             if self.dooversample[num_chan_per_board*(num_board-board-1)+1]: self.oversample(1,3)
             if self.dooversample[num_chan_per_board*(num_board-board-1)]==9: self.overoversample(0,1)
+            self.boarddeaf.pop(board, None) # it sent the event, so it is listening
         else:
             self.timedout = True
+            self.boarddeaf[board] = self.requesttime + self.boardwaitlimit() # it may still be waiting for a trigger
             if not self.db and self.rollingtrigger: self.nbadevents += 1 # short read; counted in the status line instead of printed
             if not self.dousb: self.drain_serial() # re-sync the serial link before the next event
         if self.dologicanalyzer:

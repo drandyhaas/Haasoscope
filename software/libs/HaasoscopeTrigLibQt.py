@@ -11,7 +11,7 @@ class HaasoscopeTrig:
         self.extclock=0
         self.histostosend=-1
         self.dorolling=1
-        self.delaycounters=(0,)*16 # last known counters; safe default if a read is short
+        self.delaycounters=None # last good counters read (get_delaycounters returns None after a short read)
         print("connected trigboard serial to", port)
 
     def _drain(self):
@@ -83,10 +83,10 @@ class HaasoscopeTrig:
     def get_delaycounters(self):
         self.ser.write(bytearray([11]))  # delaycounter trigger info
         res = self.ser.read(16)
-        if len(res)!=16: # short read - keep the last good counters and resync the link
+        if len(res)!=16: # short read: resync the link, and return None (no counters, so no clock-phase adjustment)
             print("trigboard get_delaycounters short read:",len(res),"bytes")
             self._drain()
-            return self.delaycounters
+            return None
         self.delaycounters = unpack('%dB' % len(res), res)
         #print("all delaycounters:",self.delaycounters)
         return self.delaycounters
