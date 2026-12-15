@@ -777,8 +777,10 @@ class MainWindow(TemplateBaseClass):
                 if d.dologicanalyzer: nchan = HaasoscopeLibQt.num_chan_per_board + 1
                 else: nchan = HaasoscopeLibQt.num_chan_per_board
                 badmsg = " ("+str(d.nbadevents)+" bad)" if d.nbadevents>0 else ""
+                if d.nretries>0: badmsg += " ("+str(d.nretries)+" re-requested)"
                 print(self.nevents,"events,",lastrate,"Hz",round(lastrate*HaasoscopeLibQt.num_board*d.num_samples*nchan/1e6,3),"MB/s"+badmsg)
                 d.nbadevents = 0 # reset the bad-event counter for the next interval
+                d.nretries = 0
                 if lastrate>40: self.tinterval=500.
                 else: self.tinterval=100.
                 self.oldnevents=self.nevents
@@ -866,6 +868,7 @@ if __name__ == '__main__':
                 print("script set to", script)
             elif a[1] == "s" and a[2]!="r":
                 d.serialdelaytimerwait = int(a[2:])
+                d.adaptiveserialdelay = False # set by hand: keep it
                 print("serialdelaytimerwait set to", d.serialdelaytimerwait)
             elif a[1] == "p":
                 d.serport = a[2:]

@@ -1451,36 +1451,42 @@ class Haasoscope():
         except (NotImplementedError, ValueError, OSError, AttributeError) as e:
             print("serial low-latency mode unavailable:",e)
 
-    def read_serial_exact(self,n):
+    def read_serial_exact(self,n,idle=None):
         # Accumulate exactly n bytes from the serial port, tolerating bursty
         # delivery (the board streams an event in chunks). Returns fewer than n
         # only if an overall deadline elapses (a genuine overrun/incomplete event),
         # instead of mis-counting a slow-but-complete event as a timeout.
+        # With idle (seconds): also give up once bytes have started arriving and then
+        # none come for that long - the board sends an event without pauses, so the
+        # rest of it was lost on the way and waiting for the full deadline is wasted.
         transfer_s = n*11.0/self.brate
         delay_s = (n/32.0)*(2e-6*self.serialdelaytimerwait) # per-32-byte FPGA delay
         deadline = time.time() + self.sertimeout + 2.0*(transfer_s+delay_s)
         old_timeout = self.ser.timeout
-        self.ser.timeout = 0.05 # short poll; the overall deadline bounds the loop
+        self.ser.timeout = 0.05 if idle is None else min(0.05, idle/2.) # short poll; the overall deadline bounds the loop
         try:
             buf = bytearray()
+            last = None # when the last bytes arrived
             while len(buf) < n:
                 chunk = self.ser.read(n-len(buf)) # up to the poll timeout
+                now = time.time()
                 if chunk:
                     buf.extend(chunk)
-                elif time.time() > deadline:
+                    last = now
+                elif now > deadline or (idle is not None and last is not None and now-last > idle):
                     break
         finally:
             self.ser.timeout = old_timeout
         return bytes(buf)
 
-    def drain_serial(self):
-        # Discard buffered input AND drain until the line is idle, so a late tail
-        # of an aborted/incomplete event can't prepend to (desync) the next read.
-        # reset_input_buffer() alone is a one-shot flush; the read loop catches
-        # bytes that arrive just after it.
+    def drain_serial(self,quiet=0.05):
+        # Discard buffered input AND drain until the line is idle (no bytes for
+        # quiet seconds), so a late tail of an aborted/incomplete event can't
+        # prepend to (desync) the next read. reset_input_buffer() alone is a
+        # one-shot flush; the read loop catches bytes that arrive just after it.
         try:
             old_timeout = self.ser.timeout
-            self.ser.timeout = 0.05
+            self.ser.timeout = quiet
             self.ser.reset_input_buffer()
             while self.ser.read(4096): # exits ~one poll after the line goes quiet
                 pass
@@ -1488,9 +1494,79 @@ class Haasoscope():
         except Exception:
             pass
 
+    # Serial event readout with a checksum (firmware 25+): command 153 sends the event like 51, followed by
+    # the 16-bit sum of all its bytes. An event that arrives short or corrupted is re-requested: 153 again,
+    # without re-priming the trigger, re-sends the same event. So over serial no event is lost or shown
+    # with bad bytes, whatever the USB-serial driver or host does.
+    serialretries = 5 # how many times one event is re-requested before giving up on it
+    serialidle = 0.03 # s with no bytes, part-way through an event, after which the rest of it is taken as lost
+    nretries = 0 # re-requested events since the last status print (shown in the status line)
+    adaptiveserialdelay = True # tune serialdelaytimerwait to the retry rate (turned off when -s sets it by hand)
+    adaptwindow = 100 # events per decision of the adaptive serial delay
+    adaptevents = 0
+    adaptretries = 0
+    adaptlevels = (0, 25, 100, 400) # the serialdelaytimerwait values it chooses among
+    adaptlevel = 0 # index of the current one in adaptlevels
+    adaptseen = None # {level index: retry rate seen there}
+    adaptnwindows = 0
+
+    def read_serial_checked(self,board):
+        # Read one event requested with 153 (and its logic analyzer bytes, if on), checking its sum, and
+        # re-request it until a good copy arrives. Returns (event bytes, logic analyzer bytes), or two empty
+        # byte strings if no good copy came: nothing at all (no trigger yet), or serialretries bad copies.
+        nev = int(self.num_bytes)
+        nlogic = int(self.num_bytes/num_chan_per_board) if self.dologicanalyzer else 0
+        n = nev+nlogic
+        for attempt in range(self.serialretries+1):
+            if attempt>0:
+                self.drain_serial(self.serialidle) # let any late tail of the bad copy go by, so the board is listening again
+                self.nretries += 1
+                self.adaptretries += 1
+                self.ser.write(bytearray([153,board]))
+                if self.dolockin: self.getlockindata(board)
+            r = self.read_serial_exact(n+2, self.serialidle)
+            if len(r)==n+2 and (sum(r[:n]) & 0xffff) == (r[n] | (r[n+1]<<8)):
+                return r[:nev], r[nev:n]
+            if self.db: print(time.time()-self.oldtime,"bad event from board",board,"attempt",attempt,": got",len(r),"of",n+2,"bytes")
+            if len(r)==0: break # the board sent nothing: don't ask again (it may still be waiting for a trigger)
+        return b"", b""
+
+    def adapt_serial_delay(self):
+        # Called once per event read with a checksum. Every adaptwindow events, look at how many had to be
+        # re-requested, and pick the board's serial pace (serialdelaytimerwait) that wastes the least time:
+        # slowing the output down costs time on every event, a retry costs about two events' time plus the idle
+        # waits. A host that can't keep up (slow machine or USB-serial driver) has many retries at full speed, and
+        # gets slowed down for as long as that pays; bytes lost to host-side stalls don't depend on the board's
+        # pace, so then it stays fast. Now and then it forgets what it saw and tries full speed again.
+        self.adaptevents += 1
+        if self.adaptevents < self.adaptwindow: return
+        rate = self.adaptretries/self.adaptevents
+        self.adaptevents = 0
+        self.adaptretries = 0
+        self.adaptnwindows += 1
+        if self.adaptseen is None or self.adaptnwindows%100 == 0: self.adaptseen = {}
+        i = self.adaptlevel
+        self.adaptseen[i] = rate
+        nbytes = self.num_bytes*(1.25 if self.dologicanalyzer else 1.)
+        tevent = nbytes*11./self.brate
+        def cost(j): # time lost per event at level j: the throttle, plus the retries seen there
+            return (nbytes/32.)*2e-6*self.adaptlevels[j] + self.adaptseen[j]*(2*tevent+2*self.serialidle)
+        helped = i==0 or i-1 not in self.adaptseen or cost(i) < cost(i-1) # did the last slow-down pay off?
+        if rate > 0.1 and helped and i+1 < len(self.adaptlevels) and i+1 not in self.adaptseen: new = i+1 # many retries: try slower
+        elif 0 not in self.adaptseen: new = 0 # (just forgot what it saw) try full speed again
+        else: new = min(self.adaptseen, key=cost)
+        if new != i:
+            self.adaptlevel = new
+            self.serialdelaytimerwait = self.adaptlevels[new]
+            print("retried", round(100*rate,1), "% of events: changing serial delay to", self.serialdelaytimerwait)
+            self.tellserialdelaytimerwait()
+
     def getdata(self,board):
+        usecrc = not self.dousb and self.minfirmwareversion>=25 # serial readout with a checksum, re-requesting bad events
         if not self.dousb or not self.dousbparallel:
-            if self.minfirmwareversion>=17:
+            if usecrc:
+                self.ser.write(bytearray([153,board]))
+            elif self.minfirmwareversion>=17:
                 self.ser.write(bytearray([51,board]))
             else:
                 self.ser.write(bytearray([10 + board]))
@@ -1531,6 +1607,12 @@ class Haasoscope():
                 print(type(e).__name__, "Error reading from USB2", self.usbsermap[board])
                 self.timedout = True # so the caller doesn't redraw/save the previous (stale) event
                 return
+        elif usecrc:
+            rslt, rsltlogic = self.read_serial_checked(board)
+            # (only after a good event: then the board has finished sending and is listening; after no reply it may
+            # still be waiting for a trigger, ignoring commands, and the delay command's argument bytes would then be
+            # taken as commands of their own)
+            if self.adaptiveserialdelay and rslt: self.adapt_serial_delay()
         else:
             rslt = self.read_serial_exact(int(self.num_bytes))
         if self.flyingfast: return
@@ -1590,12 +1672,14 @@ class Haasoscope():
                 except Exception as e:
                     print(type(e).__name__, "Error reading from USB2", self.usbsermap[board])
                     return
+            elif usecrc:
+                rslt = rsltlogic # already read and checked together with the event
             else:
                 rslt = self.read_serial_exact(logicbytes)
             if self.db: print(time.time()-self.oldtime,"getdata wanted",logicbytes,"logic bytes and got",len(rslt),"from board",board)
             if len(rslt)==logicbytes+padding:
                 self.ydatalogic=np.frombuffer(rslt,dtype=np.uint8,count=self.num_samples,offset=padding-endpadding)
-            else:
+            elif not usecrc: # (a bad checksummed event was already counted and drained above)
                 if not self.db and self.rollingtrigger: self.nbadevents += 1 # short logic read; counted in the status line instead of printed
                 if not self.dousb: self.drain_serial() # re-sync the serial link before the next event
 
@@ -1811,6 +1895,9 @@ class Haasoscope():
             self.telldownsample(self.downsample)
             self.togglehighres()
             self.settriggertime(self.triggertimethresh)
+            if self.minfirmwareversion>=25 and self.adaptiveserialdelay:
+                self.serialdelaytimerwait = 0 # events are checksummed and re-requested: start at full speed, and slow down only if this host needs it (adapt_serial_delay)
+                self.adaptlevel = 0; self.adaptseen = None; self.adaptevents = 0; self.adaptretries = 0
             self.tellserialdelaytimerwait()
             self.tellSPIsetup(0) #0.9V CM but not connected
             self.tellSPIsetup(11) #offset binary output

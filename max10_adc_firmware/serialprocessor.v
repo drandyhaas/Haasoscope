@@ -136,6 +136,13 @@ trigratecounter,trigratecountreset);
   // until reset. After USB_WAIT_TIMEOUT the write is abandoned and the FSM returns to READ.
   integer usbwaitcounter=0;
   localparam USB_WAIT_TIMEOUT = 12500000; // 0.25 s at 50 MHz - a working hat drains in microseconds
+  // Event readout with command 153 (instead of 51) appends a 16-bit sum of all the event's bytes, so the
+  // host can verify every event it gets over serial and simply re-request it (153 again, without
+  // re-priming, re-sends the same event) if a byte was lost or corrupted on the way.
+  reg sendcrc=0;          // the event being sent was requested with 153
+  reg [15:0] evsum=0;     // running sum of the event bytes sent so far
+  reg [7:0] txbyte;       // the event byte being handed to the UART
+  reg rearmaftercrc=0;    // autorearm the trigger once the checksum has gone out
   reg addonetoextradata=0;
   
   output wire clk_rd;
@@ -338,6 +345,7 @@ trigratecounter,trigratecountreset);
 			else if (readdata > 9 && readdata < 20) begin // got character "10-19"
 				if (myid==(readdata-10)) begin
 					//read me out
+					sendcrc=0;
 					serial_passthrough=0;
 					timeoutcounter=0;//start the clock
 					state=WAITING;
@@ -394,14 +402,15 @@ trigratecounter,trigratecountreset);
 					state=READ;
 				end
 			end
-			else if (readdata==51) begin
+			else if (readdata==51 || readdata==153) begin // 153: same, but append a 16-bit checksum (serial only)
 				byteswanted=1;//wait for next byte which is the board to read out (replacing 10-19)
-				comdata=readdata;	
+				comdata=readdata;
 				newcomdata=1; //pass it on
 				if (bytesread<byteswanted) state=READMORE;
 				else begin
 					if (myid==extradata[0] || extradata[0]==255) begin // if 255 all boards read out with one command
 						//read me out
+						sendcrc=(readdata==153);
 						serial_passthrough=0;
 						timeoutcounter=0;//start the clock
 						state=WAITING;
@@ -876,7 +885,7 @@ trigratecounter,trigratecountreset);
 				end
 				else begin
 					ioCountToSend = 1;
-					data[0]=24; // this is the firmware version (24: USB2 write timeout, so a missing hat can't hang the board)
+					data[0]=25; // this is the firmware version (25: command 153 = event readout with checksum)
 					state=WRITE1;
 				end
 				
@@ -983,6 +992,7 @@ trigratecounter,trigratecountreset);
 			timeoutcounter=timeoutcounter+1;
 			if (ext_data_ready) begin // can read out
 				SendCount= 0;
+				evsum=0;
 				rdaddress_slow = wraddress_triggerpoint - triggerpoint;// - 1;
 				rdadtwo_slow = rdaddress_slow;
 				thecounterbit=thecounter[clockbitstowait];
@@ -1116,14 +1126,16 @@ trigratecounter,trigratecountreset);
 			rden = 1;
 			//rotate through the outputs
 			case(SendCount[ram_width+2:ram_width])
-			0: txData<=ram_output1;
-			1: txData<=ram_output2;
-			2: txData<=ram_output3;
-			3: txData<=ram_output4;
-			4: txData<=digital_buffer1; // the digital logic analyzer buffer
+			0: txbyte=ram_output1;
+			1: txbyte=ram_output2;
+			2: txbyte=ram_output3;
+			3: txbyte=ram_output4;
+			4: txbyte=digital_buffer1; // the digital logic analyzer buffer
 			endcase
-			if( (!txBusy) && (thecounter[clockbitstowait]!=thecounterbit)) begin // wait a few clock cycles				
-				txStart<= 1;				
+			txData<=txbyte;
+			if( (!txBusy) && (thecounter[clockbitstowait]!=thecounterbit)) begin // wait a few clock cycles
+				txStart<= 1;
+				evsum = evsum + txbyte; // the byte the UART latches on the next clock (txData<=txbyte above)
 				serialdelaycounter=serialdelaycounter+1;
 				SendCount = SendCount + (2**sendincrement);
 				rdaddress_slow = rdaddress_slow + (2**sendincrement);
@@ -1147,11 +1159,22 @@ trigratecounter,trigratecountreset);
 				if(SendCount[ram_width+2:ram_width]==blockstosend) begin // it's 5 (or more) blocks including the logic analyzer info
 					if (!checkfastusbwriting) begin
 						rden = 0;
-						if (autorearm) begin
-							//tell them all to prime the trigger
-							get_ext_data=1;
+						if (sendcrc) begin
+							// requested with 153: append the 16-bit sum of the event bytes, low byte first
+							data[0]=evsum[7:0];
+							data[1]=evsum[15:8];
+							ioCount=0;
+							ioCountToSend=2;
+							rearmaftercrc=autorearm; // re-prime only once the checksum is out (see WRITE2)
+							state=WRITE1;
 						end
-						state=READ;
+						else begin
+							if (autorearm) begin
+								//tell them all to prime the trigger
+								get_ext_data=1;
+							end
+							state=READ;
+						end
 					end
 					else begin
 						do_usb<=1;
@@ -1313,6 +1336,11 @@ trigratecounter,trigratecountreset);
           ioCount = ioCount + 1;
           state = WRITE1;
         end else begin
+          if (rearmaftercrc) begin
+            //tell them all to prime the trigger (autorearm, deferred until the event checksum was sent)
+            get_ext_data=1;
+            rearmaftercrc=0;
+          end
           state = READ;
         end
       end

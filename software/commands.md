@@ -70,3 +70,7 @@ Commands are received in [serialprocessor.v](../max10_adc_firmware/serialprocess
 
 `147` requests the firmware version byte to be sent back over serial from the currently active board.
 
+`51` (+ 1 more byte) tells the board with that ID to send its event data, like `10-19` (firmware 17+). An ID of `255` makes all boards send at once (used when every board has its own USB2 hat).
+
+`153` (+ 1 more byte) is the same as `51`, but over serial the board then also sends a 16-bit checksum: the sum of all the event bytes it just sent (including any logic analyzer data, but not lockin data), low byte first (firmware 25+). The software uses it to spot an event that lost or garbled bytes on the way, and asks for it again with another `153`: without a new `100`, the board sends the same event again. Over USB2 no checksum is sent.
+
