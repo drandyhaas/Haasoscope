@@ -540,7 +540,35 @@ class Haasoscope():
             self.ser.write(bytearray([137]))
             print("dousb toggled to",self.dousb,"and dofastusb is",self.dofastusb,"and dousbparallel is",self.dousbparallel)
             self.telltickstowait()
-    
+
+    def enableusb2(self): # switch event readout to USB2, checking that board data really arrives over it; returns whether USB2 readout is on
+        if self.dousb: return True
+        if self.dofastusb or self.domt: # these modes set up their USB2 connections only at startup
+            self.toggledousb(); return self.dousb
+        if len(self.usbser)==0 and not self.openusbports(): # the ports were released after an earlier failed attempt
+            self.closeusbports(); return False
+        self.toggledousb()
+        if not self.dousb: return False # no USB2 connections found
+        if len(self.usbsermap)==num_board and np.all(np.asarray(self.usbsermap)>=0): return True # already know which connection has each board's data
+        if self.makeusbsermap(): return True
+        self.usb2fallback()
+        return False
+
+    def usb2fallback(self): # no board data came over USB2: go back to serial readout, and release the USB2 ports
+        # Autodetect takes any FT232H (0403:6014), which can be some other device rather than a USB2 hat on this
+        # board, so don't keep its port open. Ticking USB2 in the GUI calls enableusb2(), which reopens and retries.
+        print("no board data over USB2 (is there a USB2 hat on the board?) - using serial readout instead")
+        if self.minfirmwareversion<24:
+            print("WARNING: firmware <24 hangs waiting for a missing USB2 hat - power cycle the board if it stops responding")
+        time.sleep(0.25) # let the board's USB2 write time out (firmware >=24) so it is listening for commands again
+        self.toggledousb() # sends 137, so the board sends its events over serial again
+        self.closeusbports()
+
+    def closeusbports(self): # close the non-fastusb USB2 serial ports, which openusbports() can reopen later
+        for p in self.usbser: p.close()
+        self.usbser=[]
+        self.usbsermap=[]
+
     def togglehighres(self):#toggle whether to do highres averaging during downsampling or not
             self.ser.write(bytearray([143]))
             self.dohighres = not self.dohighres
@@ -1817,7 +1845,9 @@ class Haasoscope():
                     print("   starting process",bn)
                     pro.start()
             if self.dousb:
-                if not self.makeusbsermap(): return False # figure out which usb connection has which board's data
+                if not self.makeusbsermap(): # figure out which usb connection has which board's data
+                    if self.dofastusb or self.domt: return False
+                    self.usb2fallback() # carry on with serial readout; USB2 can be retried later from the GUI
             self.getIDs() # get the unique ID of each board, for calibration etc.
             self.readcalib() # get the calibrated DAC values for each board; if it fails then use defaults
             if self.dotriggercounter > 0 and self.minfirmwareversion >= 22: # initialize the trigger rate counter to 0
@@ -1873,15 +1903,7 @@ class Haasoscope():
             print("connected serial to",self.serport,", timeout",self.sertimeout,"seconds")
             self.try_low_latency() # proper host-side fix for high-baud byte loss (no throttling)
         else: self.ser=""
-        # macOS's FTDI VCP driver rejects custom baud rates above the FT232H's real
-        # 12Mbaud UART ceiling (IOSSIOSPEED -> EINVAL); Windows/Linux tolerate the 32M request.
-        usbbrate = 12*1000000 if memac else 8*4000000
-        for p in self.usbport:
-            try:
-                self.usbser.append(Serial(p,usbbrate,timeout=self.sertimeout))
-            except SerialException:
-                print("Could not open",p,"!"); return False
-            print("connected USBserial to",p,",",round(usbbrate/1e6),"Mb/s, timeout",self.sertimeout,"seconds")
+        if not self.openusbports(): return False
         if enable_fastusb and self.dofastusb and useftd2xx and ftd.listDevices():
             for ftd_n in range(len(ftd.listDevices())):
                 if str(ftd.getDeviceInfoDetail(ftd_n)["description"]).find("Haasoscope")>=0:
@@ -1910,6 +1932,18 @@ class Haasoscope():
                     self.usbser.append(ftd_d)
                     self.usbsern.append(ftd_n)
         if self.serport=="": print("No serial COM port opened!"); return False
+        return True
+
+    def openusbports(self): # open the (non-fastusb) USB2 serial ports listed in self.usbport
+        # macOS's FTDI VCP driver rejects custom baud rates above the FT232H's real
+        # 12Mbaud UART ceiling (IOSSIOSPEED -> EINVAL); Windows/Linux tolerate the 32M request.
+        usbbrate = 12*1000000 if memac else 8*4000000
+        for p in self.usbport:
+            try:
+                self.usbser.append(Serial(p,usbbrate,timeout=self.sertimeout))
+            except SerialException:
+                print("Could not open",p,"!"); return False
+            print("connected USBserial to",p,",",round(usbbrate/1e6),"Mb/s, timeout",self.sertimeout,"seconds")
         return True
 
 def receiver(name, conn, padding,num_samples,xydata_shape,xydata_array,xydatalogicraw_shape,xydatalogicraw_array):

@@ -324,8 +324,10 @@ class MainWindow(TemplateBaseClass):
         
     def usb2(self):
         if self.ui.usb2Check.checkState() == QtCore.Qt.Checked:
-            if not d.dousb:
-                d.toggledousb()
+            if not d.dousb and not d.enableusb2(): # no board data over USB2, so it stayed on serial readout
+                self.ui.usb2Check.blockSignals(True)
+                self.ui.usb2Check.setCheckState(QtCore.Qt.Unchecked)
+                self.ui.usb2Check.blockSignals(False)
         else:
             if d.dousb:
                 d.toggledousb()

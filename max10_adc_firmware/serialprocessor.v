@@ -130,6 +130,12 @@ trigratecounter,trigratecountreset);
   integer rxgapcounter=0;
   localparam READMORE_IDLE_TIMEOUT = 12500000; // 0.25 s at 50 MHz - far longer than any
                                                // valid inter-byte gap, much shorter than a hang
+  // Cycles spent waiting on the FT232H USB2 hat during an event write. With no hat attached
+  // (or nothing reading it on the PC) TXE# never signals ready and the fast-USB 60 MHz clock
+  // never runs, so without a limit the FSM would wait forever and ignore all serial commands
+  // until reset. After USB_WAIT_TIMEOUT the write is abandoned and the FSM returns to READ.
+  integer usbwaitcounter=0;
+  localparam USB_WAIT_TIMEOUT = 12500000; // 0.25 s at 50 MHz - a working hat drains in microseconds
   reg addonetoextradata=0;
   
   output wire clk_rd;
@@ -870,7 +876,7 @@ trigratecounter,trigratecountreset);
 				end
 				else begin
 					ioCountToSend = 1;
-					data[0]=23; // this is the firmware version (23: READMORE resync + framing-error drop)
+					data[0]=24; // this is the firmware version (24: USB2 write timeout, so a missing hat can't hang the board)
 					state=WRITE1;
 				end
 				
@@ -1169,13 +1175,22 @@ trigratecounter,trigratecountreset);
 		end
 		
 		WRITE_USB_EXT1: begin
+			//debug2<=1;
+			rden = 1;
 			if (usb_txe_not_busy) begin
+				usbwaitcounter = 0;
 				thecounterbit=thecounter[clockbitstowait];
 				usb2counter<=0;
 				state=WRITE_USB_EXT2;
 			end
-			//debug2<=1;
-			rden = 1;
+			else if (usbwaitcounter >= USB_WAIT_TIMEOUT) begin
+				// The hat never became ready (none attached, or not being read): give up on
+				// this event and go back to accepting commands, rather than hanging forever.
+				usbwaitcounter = 0;
+				rden = 0;
+				state=READ;
+			end
+			else usbwaitcounter = usbwaitcounter + 1;
 		end
 		WRITE_USB_EXT2: begin
 			//debug2<=0;
@@ -1306,6 +1321,7 @@ trigratecounter,trigratecountreset);
 		 WRITE_USBFAST_EXT1: begin
 			send_fast_usb2=1;
 			rden=1;
+			usbwaitcounter = 0;
 			if (usbdonecounterslow>1) state=WRITE_USBFAST_EXT2;
 			else usbdonecounterslow<=usbdonecounterslow+1;
 		 end
@@ -1324,6 +1340,14 @@ trigratecounter,trigratecountreset);
 				end
 				else usbdonecounterslow<=usbdonecounterslow-1;
 			end
+			else if (usbwaitcounter >= USB_WAIT_TIMEOUT) begin
+				// The fast-USB writer (clocked by the hat's 60 MHz clock) never finished: no hat,
+				// or not being read. Give up on this event and go back to accepting commands.
+				usbwaitcounter = 0;
+				rden=0;
+				state=READ;
+			end
+			else usbwaitcounter = usbwaitcounter + 1;
 		 end
 		
     endcase
