@@ -143,6 +143,11 @@ trigratecounter,trigratecountreset);
   reg [15:0] evsum=0;     // running sum of the event bytes sent so far
   reg [7:0] txbyte;       // the event byte being handed to the UART
   reg rearmaftercrc=0;    // autorearm the trigger once the checksum has gone out
+  // The sample RAMs' read port registers its address, read enable and output, so ram_outputN shows the sample at a
+  // new read address only a few clocks after it is set. Clocks since the readout started (saturating): the first
+  // byte of an event (serial or slow USB2) is not sent before it is valid. Later bytes are always far enough apart.
+  reg [3:0] ramsettle=0;
+  localparam RAM_SETTLE = 8;
   reg addonetoextradata=0;
   
   output wire clk_rd;
@@ -273,6 +278,7 @@ trigratecounter,trigratecountreset);
     // saturate at the timeout so the integer can't run away.
     if (rxReady) rxgapcounter = 0;
     else if (rxgapcounter < READMORE_IDLE_TIMEOUT) rxgapcounter = rxgapcounter + 1;
+    if (ramsettle!=RAM_SETTLE) ramsettle=ramsettle+1;
     case (state)
 	 
       READ: begin
@@ -885,7 +891,7 @@ trigratecounter,trigratecountreset);
 				end
 				else begin
 					ioCountToSend = 1;
-					data[0]=25; // this is the firmware version (25: command 153 = event readout with checksum)
+					data[0]=26; // this is the firmware version (26: first event byte valid, readout not cut short by a late trigger)
 					state=WRITE1;
 				end
 				
@@ -993,6 +999,8 @@ trigratecounter,trigratecountreset);
 			if (ext_data_ready) begin // can read out
 				SendCount= 0;
 				evsum=0;
+				timeoutcounter=0; // the readout gets its own timeout, however late in the wait the trigger came
+				ramsettle=0; // the read address is set just below
 				rdaddress_slow = wraddress_triggerpoint - triggerpoint;// - 1;
 				rdadtwo_slow = rdaddress_slow;
 				thecounterbit=thecounter[clockbitstowait];
@@ -1111,6 +1119,7 @@ trigratecounter,trigratecountreset);
 		  else begin
 				rdaddress_slow = wraddress_triggerpoint - triggerpoint;// - 1;
 				rdadtwo_slow = rdaddress_slow;
+				ramsettle=0;
 				thecounterbit=thecounter[clockbitstowait];
 				if (do_usb) begin
 					if (do_fast_usb) begin
@@ -1133,7 +1142,7 @@ trigratecounter,trigratecountreset);
 			4: txbyte=digital_buffer1; // the digital logic analyzer buffer
 			endcase
 			txData<=txbyte;
-			if( (!txBusy) && (thecounter[clockbitstowait]!=thecounterbit)) begin // wait a few clock cycles
+			if( (!txBusy) && (thecounter[clockbitstowait]!=thecounterbit) && ramsettle==RAM_SETTLE) begin // wait a few clock cycles
 				txStart<= 1;
 				evsum = evsum + txbyte; // the byte the UART latches on the next clock (txData<=txbyte above)
 				serialdelaycounter=serialdelaycounter+1;
@@ -1226,7 +1235,7 @@ trigratecounter,trigratecountreset);
 				3: usb_dataio_slow<=ram_output4;
 				4: usb_dataio_slow<=digital_buffer1; // the digital logic analyzer buffer
 			endcase
-			if( (usb2counter>clockbitstowait) && (thecounter[clockbitstowait]!=thecounterbit)) begin // wait a few clock cycles (usb2counter was set to 0 in last state)
+			if( (usb2counter>clockbitstowait) && (thecounter[clockbitstowait]!=thecounterbit) && ramsettle==RAM_SETTLE) begin // wait a few clock cycles (usb2counter was set to 0 in last state)
 				SendCount = SendCount + (2**sendincrement);
 				rdaddress_slow = rdaddress_slow + (2**sendincrement);
 				rdadtwo_slow = rdaddress_slow;
