@@ -5,11 +5,19 @@ pyqtgraph widget with UI template created with Qt Designer
 
 import numpy as np
 import sys, time, traceback
+from contextlib import contextmanager
 from serial import SerialException
 import PyQt5.QtCore # (first: pyqtgraph then uses PyQt5, which this needs, even if PyQt6 is installed too)
 import pyqtgraph as pg
 from pyqtgraph.Qt import QtCore, QtWidgets, QtGui, loadUiType
 import h5py
+
+@contextmanager
+def signalsblocked(*widgets): # set widgets to show a state without their handlers acting on it
+    old = [w.blockSignals(True) for w in widgets]
+    try: yield
+    finally:
+        for w, o in zip(widgets, old): w.blockSignals(o)
 
 # Define fft window class from template
 FFTWindowTemplate, FFTTemplateBaseClass = loadUiType("HaasoscopeFFT.ui")
@@ -115,8 +123,16 @@ class MainWindow(TemplateBaseClass):
 
     def selectchannel(self):
         d.selectedchannel=self.ui.chanBox.value()
+        ui=self.ui
+        # The controls show the selected channel's settings: their handlers must not act on that (e.g. "Displayed"
+        # would turn its "Triggering on" back on, and the offset box would send its value to the DAC)
+        with signalsblocked(ui.dacBox, ui.minidisplayCheck, ui.acdcCheck, ui.gainCheck, ui.supergainCheck, ui.ohmCheck,
+                            ui.usb2Check, ui.chanonCheck, ui.trigchanonCheck, ui.oversampCheck, ui.overoversampCheck):
+            self.showchannelstate()
+
+    def showchannelstate(self): # (part of selectchannel)
         self.ui.dacBox.setValue(d.chanlevel[d.selectedchannel].astype(int))
-        
+
         if d.chanforscreen == d.selectedchannel:   self.ui.minidisplayCheck.setCheckState(QtCore.Qt.Checked)
         else:   self.ui.minidisplayCheck.setCheckState(QtCore.Qt.Unchecked)
         if d.acdc[d.selectedchannel]:   self.ui.acdcCheck.setCheckState(QtCore.Qt.Unchecked)
@@ -151,7 +167,23 @@ class MainWindow(TemplateBaseClass):
         
         if d.selectedchannel%HaasoscopeLibQt.num_chan_per_board>0:  self.ui.overoversampCheck.setEnabled(False)
         else:   self.ui.overoversampCheck.setEnabled(True)
-    
+
+    def showboardstate(self): # make all the controls show the library's (so the boards') settings, after startup or a -script
+        ui=self.ui
+        with signalsblocked(ui.highresCheck, ui.autorearmCheck, ui.noselftrigCheck, ui.exttrigCheck, ui.logicCheck,
+                            ui.avgCheck, ui.risingedgeCheck, ui.totBox):
+            ui.highresCheck.setChecked(bool(d.dohighres))
+            ui.autorearmCheck.setChecked(bool(d.autorearm))
+            ui.noselftrigCheck.setChecked(bool(d.noselftrig))
+            ui.exttrigCheck.setChecked(bool(d.useexttrig))
+            ui.logicCheck.setChecked(bool(d.dologicanalyzer))
+            ui.avgCheck.setChecked(bool(d.average))
+            ui.risingedgeCheck.setChecked(not d.fallingedge)
+            ui.totBox.setValue(int(d.triggertimethresh))
+        ui.rollingButton.setChecked(bool(d.rolltrigger))
+        ui.rollingButton.setText("Rolling/Auto" if d.rolltrigger else "Normal")
+        self.selectchannel()
+
     def oversamp(self):
         ch = d.selectedchannel
         if d.oversamp(ch)>=0:
@@ -605,7 +637,8 @@ class MainWindow(TemplateBaseClass):
         self.timechanged()
         self.ui.totBox.setMaximum(d.num_samples)
         self.ui.plot.showGrid(x=True, y=True)
-    
+        self.showboardstate() # init() set the calibrated offsets, highres, USB2 etc.
+
     def closeEvent(self, event):
         print("Handling closeEvent")
         self.timer.stop()
@@ -939,6 +972,7 @@ if __name__ == '__main__':
         if script != "":
             print("Excecuting file", script)
             exec(open(script).read())
+            win.showboardstate() # the script may have changed settings in the library directly
 
         win.dostartstop()
     except SerialException:

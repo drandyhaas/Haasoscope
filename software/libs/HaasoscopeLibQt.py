@@ -329,6 +329,7 @@ class Haasoscope():
         #tell it the trigger time over/under threshold required
         if ttt>self.num_samples and ttt>10:
             print("trigger time over/under thresh can't be bigger than num samples",self.num_samples); return
+        self.triggertimethresh=ttt # (so the GUI can show it)
         usedownsamplefortriggertot=True
         if usedownsamplefortriggertot: ttt+=pow(2,max_ram_width) #set bit [ram_width] (max) = 1
         self.ser.write(bytearray([129]))
@@ -2028,7 +2029,7 @@ class Haasoscope():
             print("connected serial to",self.serport,", timeout",self.sertimeout,"seconds")
             self.try_low_latency() # proper host-side fix for high-baud byte loss (no throttling)
         else: self.ser=""
-        if not self.openusbports(): return False
+        self.openusbports() # (no USB2 port is fine: events then come over serial)
         if enable_fastusb and self.dofastusb and useftd2xx and ftd.listDevices():
             for ftd_n in range(len(ftd.listDevices())):
                 if str(ftd.getDeviceInfoDetail(ftd_n)["description"]).find("Haasoscope")>=0:
@@ -2059,17 +2060,19 @@ class Haasoscope():
         if self.serport=="": print("No serial COM port opened!"); return False
         return True
 
-    def openusbports(self): # open the (non-fastusb) USB2 serial ports listed in self.usbport
+    def openusbports(self): # open the (non-fastusb) USB2 serial ports listed in self.usbport; returns whether any opened
         # macOS's FTDI VCP driver rejects custom baud rates above the FT232H's real
         # 12Mbaud UART ceiling (IOSSIOSPEED -> EINVAL); Windows/Linux tolerate the 32M request.
+        # A port that won't open is skipped: autodetect takes any FT232H, which can be some other device that another
+        # program has open. Events are then read over serial (or over the USB2 ports that did open).
         usbbrate = 12*1000000 if memac else 8*4000000
         for p in self.usbport:
             try:
                 self.usbser.append(Serial(p,usbbrate,timeout=self.sertimeout))
-            except SerialException:
-                print("Could not open",p,"!"); return False
+            except (SerialException, OSError, ValueError) as e:
+                print("Could not open USB2 port",p,"- skipping it (",e,")"); continue
             print("connected USBserial to",p,",",round(usbbrate/1e6),"Mb/s, timeout",self.sertimeout,"seconds")
-        return True
+        return len(self.usbser)>0
 
 def receiver(name, conn, padding,num_samples,xydata_shape,xydata_array,xydatalogicraw_shape,xydatalogicraw_array):
     usb = None
