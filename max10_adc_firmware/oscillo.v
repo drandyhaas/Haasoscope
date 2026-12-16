@@ -197,15 +197,15 @@ always @(posedge clk_flash) begin
 	end
 end
 
-reg[12:0] ext_trig_in_delay_bits=0;
+reg[31:0] ext_trig_in_delay_bits=0; // ext_trig_delay is 0-31 (it indexed past a 13-bit register, so 13-31 never fired)
 reg ext_trig_in_delayed;
 always @(posedge clk_flash) begin
 	ext_trig_in_delayed <= ext_trig_in_delay_bits[ext_trig_delay];
-	ext_trig_in_delay_bits <= {ext_trig_in_delay_bits[12-1:0], ext_trig_in};
+	ext_trig_in_delay_bits <= {ext_trig_in_delay_bits[30:0], ext_trig_in};
 end
 
 reg[31:0] thecounter; // counter for the rolling trigger
-reg[1:0] nselftrigstemp[4]; // number of self trig channels fired, other than this one
+reg[2:0] nselftrigstemp[4]; // number of self trig channels fired, other than this one (0-4: with 150, all 4 channels can count)
 reg[7:0] selftrigtemphold[4]; // will keep track of which channel have fired
 always @(posedge clk_flash) begin
 	if (Trigger) thecounter<=0; else thecounter<=thecounter+1;

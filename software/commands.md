@@ -14,7 +14,7 @@ Commands are received in [serialprocessor.v](../max10_adc_firmware/serialprocess
 
 `110-119` tells boards to send the "slow ADC" data from a given pin. For instance, 110 sends the data from all boards from slow ADC input 1 (pin 6), 118 would send slow ADC data from input 8 (pin 14), etc. The data is sent as N samples (set below), and each sample is 2 bytes. The first byte is the lowest 8 bits (0-255), and the second holds the higher 4 bits (0-15). It's a 12-bit ADC. So the 12-bit value is 256 times the second byte plus the first byte.
 
-`120` (+ 2 more bytes) is how many slow ADC samples to send. It is `256*a+b` samples, where `a` is the first byte and `b` is the second byte. For instance, `120 1 10` would send `256*1+10=266` samples.
+`120` (+ 2 more bytes) is how many slow ADC samples to send. It is `256*a+b` samples, where `a` is the first byte and `b` is the second byte. For instance, `120 1 10` would send `256*1+10=266` samples. It can be 1 to 2047 (firmware 28+ keeps it in that range; with older firmware, 0 or more than 2047 hangs the board until it is power-cycled).
 
 `121` (+ 2 more bytes) is the trigger point in time (how many samples to record before the trigger). It is `256*a+b` samples, where `a` is the first byte and `b` is the second byte. Add pow(2,12) to the number (i.e. 16 to a) in order to use the current timebase in the calculation (recommended!).
 
@@ -36,7 +36,7 @@ Commands are received in [serialprocessor.v](../max10_adc_firmware/serialprocess
 
 `130` (+ 1 more byte) toggles whether the trigger is active for a given channel, e.g. `130 6` would toggle the trigger activity for channel 6.
 
-`131` (+ 2 more bytes) is for talking to the SPI interface on the fast ADCs on all boards. The first byte is the 7 bit address to send to on the ADC, and the second is the byte sent to that address. See the [max19506 datasheet](https://datasheets.maximintegrated.com/en/ds/MAX19506.pdf) for info, and/or see the example commands in `tellSPIsetup` in [the python library](https://github.com/drandyhaas/Haasoscope/blob/master/software/libs/HaasoscopeLibQt.py).
+`131` (+ 2 more bytes) is for talking to the SPI interface on the fast ADCs on all boards. The first byte is the 7 bit address to send to on the ADC, and the second is the byte sent to that address. See the [max19506 datasheet](https://datasheets.maximintegrated.com/en/ds/MAX19506.pdf) for info, and/or see the example commands in `tellSPIsetup` in [the python library](https://github.com/drandyhaas/Haasoscope/blob/master/software/libs/HaasoscopeLibQt.py). With firmware 28+ the next command can follow right away; older firmware drops any byte that comes in the next ~15 us, while it sends the SPI write.
 
 `132/133` will send the delaycounter / carrycounter extra data (1 byte) from the active board.
 
@@ -68,7 +68,7 @@ Commands are received in [serialprocessor.v](../max10_adc_firmware/serialprocess
 
 `146` (+ 3 more bytes) requests a byte to be read from i2c (e.g. ioexpander inputs) from a given i2c address, chip address, and board. The byte sent back is the one the previous `146` read (the read takes a while), so send it twice, a few ms apart, for a fresh value.
 
-`147` requests the firmware version byte to be sent back over serial from the currently active board. It also puts most settings back to their defaults (trigger, samples, USB2, lockin, ...).
+`147` requests the firmware version byte to be sent back over serial from the currently active board. It also puts most settings back to their defaults (trigger, samples, USB2, lockin, ...). With firmware 28+ that includes setting the gain and oversampling relays to their defaults (gain low, no oversampling); older firmware only reset its own copy of them, so the relays stayed as they were until the next `134` or `141`.
 
 `51` (+ 1 more byte) tells the board with that ID to send its event data, like `10-19` (firmware 17+). An ID of `255` makes all boards send at once (used when every board has its own USB2 hat).
 

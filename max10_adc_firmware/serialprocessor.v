@@ -100,13 +100,25 @@ clock_in, clk_adc);
 	reg [3:0] i2c_datacounttosend,i2c_datacount;
 	reg i2cgo=0;
 	reg i2cdoread=0;
-	// A host I2C request (gain/oversampling relays, offset DACs, reads) waiting for the I2C engine to be free; see the
+	// A host I2C request (136 writes, e.g. the offset DACs, and 146 reads) waiting for the I2C engine to be free; see the
 	// start of the main always block. (The host paces its 136s 20 ms apart, so one waiting request is enough.)
 	reg i2cpend=0;
 	reg [6:0] i2cpaddr;
 	reg [7:0] i2cpdata[3];
 	reg [3:0] i2cpcount;
 	reg i2cpread;
+	// The gain/oversampling relays (port A of the first MCP23017) need writing out: set by 134, 141 and 147, which change
+	// gainsw/oversamp. Written with the values current when the write starts, after any waiting host request.
+	reg gainportdirty=0;
+	// An SPI write to the ADCs (131) for the SPI engine in oscillo (on its own clock), so the command decoder can go
+	// straight back to reading commands while it is sent: see the start of the main always block. A 131 takes longer
+	// to arrive over serial than the SPI write takes, so one waiting write is enough.
+	reg spipend=0;
+	reg [15:0] spipdata=0;
+	reg [1:0] spiphase=0; // 0 idle, 1 SPIsend raised until the engine starts, 2 engine sending
+	reg [3:0] spistate_s1=0, spistate_s2=0; // SPIstate, synchronized
+	reg spiidle_prev=0;
+	reg [11:0] spitimer=0;
 
   localparam READ=0, SOLVING=1, WAITING=2, WRITE_EXT1=3, WRITE_EXT2=4, WAIT_ADC1=5, WAIT_ADC2=6, WRITE_BYTE1=7, WRITE_BYTE2=8, READMORE=9, 
 	WRITE1=10, WRITE2=11,SPIWAIT=12,I2CWAIT=13,I2CSEND1=14,I2CSEND2=15,
@@ -330,6 +342,17 @@ clock_in, clk_adc);
         i2cpend=0;
         i2cgo=1;
       end
+      else if (gainportdirty) begin
+        gainportdirty=0;
+        i2c_datacounttosend=2;//how many bytes of info to send (not counting address)
+        i2c_addr=8'h20; // the first mcp io expander
+        i2cdata[0]=8'h12; // port a
+        i2cdata[1][3:0]=gainsw; // set the low 4 bits to be correct for the gain
+        i2cdata[1][7:4]=oversamp; // set the high 4 bits to be correct for the oversampling
+        i2cdata[2]=0; // not used for mcp io expanders
+        i2cdoread = 0;
+        i2cgo=1;
+      end
       else if (oldled1!=led1 || oldled2!=led2 || oldled3!=led3 || oldled4!=led4 || oldio1!=io1 || oldio2!=io2 || oldio3!=io3 || oldio4!=io4) begin
         oldled1=led1; oldled2=led2; oldled3=led3; oldled4=led4;
         oldio1=io1; oldio2=io2; oldio3=io3; oldio4=io4;
@@ -343,6 +366,22 @@ clock_in, clk_adc);
         i2cgo=1;
       end
     end
+    // Hand a waiting SPI write (131) to the SPI engine: hold SPIsend until the engine has left its idle state, then
+    // wait until it is idle again (twice in a row, since a multi-bit SPIstate can be caught mid-change) before the
+    // next one. The timeouts (82 us; a write takes about 14 us) keep a stuck engine from blocking later writes.
+    spistate_s1 <= SPIstate; spistate_s2 <= spistate_s1;
+    spiidle_prev <= (spistate_s2==0);
+    case (spiphase)
+      0: if (spipend) begin SPIsenddata=spipdata; SPIsend=1; spipend=0; spitimer=0; spiphase=1; end
+      1: begin
+        spitimer=spitimer+1'b1;
+        if (spistate_s2!=0 || spitimer==12'hfff) begin SPIsend=0; spitimer=0; spiphase=2; end
+      end
+      default: begin
+        spitimer=spitimer+1'b1;
+        if ((spistate_s2==0 && spiidle_prev) || spitimer==12'hfff) spiphase=0;
+      end
+    endcase
     case (state)
 	 
       READ: begin
@@ -353,7 +392,6 @@ clock_in, clk_adc);
 		  bytesread<=0;
 		  byteswanted<=0;
 		  newcomdata<=0;
-		  SPIsend<=0;
 		  usb_wr_slow<=1;
         ioCount = 0;
 		  send_fast_usb2=0;
@@ -614,7 +652,10 @@ clock_in, clk_adc);
 				if (bytesread<byteswanted) state=READMORE;
 				else begin
 					nsamp=256*extradata[0]+extradata[1];
-					if (nsamp>4095) nsamp=4095; //max of 4096 samples stored in the ram (12 bit writesamp address), and one less is needed (not sure why...)
+					// 1 to 2047: the slow ADC RAM holds 2048 samples (11 bit writesamp address); 0, or more than it holds, would
+					// never end the sampling loop below (WAIT_ADC), and the board would be deaf until power-cycled
+					if (nsamp>2047) nsamp=2047;
+					else if (nsamp==0) nsamp=1;
 					state=READ;
 				end
 			end
@@ -727,11 +768,12 @@ clock_in, clk_adc);
 				newcomdata=1; //pass it on
 				if (bytesread<byteswanted) state=READMORE;
 				else begin
-					SPIsenddata[15:8]=extradata[0];//0 (write) and the 7 bit address
-					SPIsenddata[7:0]=extradata[1];//the bits to write to that address
-					SPIsenddata[15]=1'b0;//write is 0
-					SPIsend=1;
-					state=SPIWAIT;
+					// (queued for the SPI engine: see the start of the always block)
+					spipdata[15:8]=extradata[0];//0 (write) and the 7 bit address
+					spipdata[7:0]=extradata[1];//the bits to write to that address
+					spipdata[15]=1'b0;//write is 0
+					spipend=1;
+					state=READ;
 				end
 			end
 			else if (readdata==132) begin // send the delaycounter TDC data, if I'm the board being read out
@@ -767,15 +809,7 @@ clock_in, clk_adc);
 					if (extradata[0]/4 ==myid) begin //I have this channel
 						gainsw[extradata[0]%4]=~gainsw[extradata[0]%4];//switch the gain of the channel
 					end
-					//now send to i2c (queued for the I2C engine: see the start of the always block)
-					i2cpcount=2;//how many bytes of info to send (not counting address)
-					i2cpaddr=8'h20; // the first mcp io expander
-					i2cpdata[0]=8'h12; // port a
-					i2cpdata[1][3:0]=gainsw; // set the low 4 bits to be correct for the gain
-					i2cpdata[1][7:4]=oversamp; // set the high 4 bits to be correct for the oversampling
-					i2cpdata[2]=0; // not used for mcp io expanders
-					i2cpread=0;
-					i2cpend=1;
+					gainportdirty=1; // write them out to the relays (queued for the I2C engine: see the start of the always block)
 					state=READ;
 				end
 			end
@@ -854,15 +888,7 @@ clock_in, clk_adc);
 					if (extradata[0]/4 ==myid) begin //I have this channel
 						oversamp[extradata[0]%4]=~oversamp[extradata[0]%4];//switch the oversampling of the channel
 					end
-					//now send to i2c (queued for the I2C engine: see the start of the always block)
-					i2cpcount=2;//how many bytes of info to send (not counting address)
-					i2cpaddr=8'h20; // the first mcp io expander
-					i2cpdata[0]=8'h12; // port a
-					i2cpdata[1][3:0]=gainsw; // set the low 4 bits to be correct for the gain
-					i2cpdata[1][7:4]=oversamp; // set the high 4 bits to be correct for the oversampling
-					i2cpdata[2]=0; // not used for mcp io expanders
-					i2cpread=0;
-					i2cpend=1;
+					gainportdirty=1; // write them out to the relays (queued for the I2C engine: see the start of the always block)
 					state=READ;
 				end
 			end			
@@ -940,7 +966,7 @@ clock_in, clk_adc);
 				end
 				else begin
 					ioCountToSend = 1;
-					data[0]=27; // this is the firmware version (27: clock-in watch, I2C requests queued, lock-in over all 8192 samples)
+					data[0]=28; // this is the firmware version (28: 147 also resets the gain relays, SPI writes queued, slow ADC readout fixed, ext trigger delays up to 31, 4-channel coincidence)
 					state=WRITE1;
 				end
 				
@@ -969,6 +995,7 @@ clock_in, clk_adc);
 				downsample=1;
 				gainsw=4'b0000;
 				oversamp=4'b0011;
+				gainportdirty=1; // and set the relays to match
 				send_fast_usb2=0;
 				do_fast_usb=0;
 				usbdonecounterslow=0;
@@ -1045,14 +1072,6 @@ clock_in, clk_adc);
 
 			else state=READ; // if we got some other command, just ignore it
       end
-		
-		SPIWAIT: begin
-			newcomdata<=0; //set this back, to just send out data once
-			//wait for SPIstate from oscillo to be nearly done
-			if (SPIstate==3) begin 
-				state=READ;
-			end
-		end
 		
 		PLLCLOCK: begin // to step the clock phase, you have to toggle scanclk a few times
 			pllclock_counter=pllclock_counter+1;
@@ -1352,8 +1371,12 @@ clock_in, clk_adc);
 			end
 		end
 
+		// The slow ADC RAM (ram1) registers writesamp, adctestout and writeadc on the clock after they are set, so the
+		// address only moves on after that clock (in WAIT_ADC1, and for the last sample in WRITE_BYTE1): sample k is
+		// stored at address k, and the readout starts with sample 0.
 		WAIT_ADC1: begin
 			newcomdata<=0; //set this back, to just send out data once
+			if (writeadc) writesamp<=writesamp+1'b1; // the previous sample has just been stored
 			writeadc<=0;
 			getadcdata<=1;
 			//if (adcready) begin
@@ -1366,21 +1389,21 @@ clock_in, clk_adc);
 				writeadc<=1;
 				getadcdata<=0;
 				if (writesamp>=(nsamp-1)) begin
-					writesamp<=0;
 					writebyte<=0;
 					thecounterbit=thecounter[clockbitstowait];
 					state<=WRITE_BYTE1;
 				end
-				else begin
-					writesamp=writesamp+1;
-					state=WAIT_ADC1;
-				end
+				else state=WAIT_ADC1;
 			end
 		end
 		WRITE_BYTE1: begin
 			newcomdata<=0; //set this back, to just send out data once
+			if (writeadc) begin // the last sample has just been stored: read out from the start
+				writesamp<=0;
+				ramsettle=0;
+			end
 			writeadc<=0;
-			if(!txBusy && (thecounter[clockbitstowait]!=thecounterbit)) begin
+			if(!txBusy && (thecounter[clockbitstowait]!=thecounterbit) && ramsettle==RAM_SETTLE) begin // (and the RAM shows the sample at writesamp)
 				if (writebyte) txData=adcramdata[11:8];
 				else txData=adcramdata[7:0];
 				txStart=1;
@@ -1395,10 +1418,12 @@ clock_in, clk_adc);
 			end
 			else begin
 				serialdelaytimer=0;
-				if (writebyte) writesamp=writesamp+1;
-				writebyte = ~writebyte;
-				if (writesamp>(nsamp-1)) state=READ;
-				else state=WRITE_BYTE1;
+				if (writebyte && writesamp>=(nsamp-1)) state=READ; // both bytes of the last sample sent
+				else begin
+					if (writebyte) begin writesamp=writesamp+1'b1; ramsettle=0; end
+					writebyte = ~writebyte;
+					state=WRITE_BYTE1;
+				end
 			end
 		end
 		

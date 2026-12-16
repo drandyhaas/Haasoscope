@@ -248,3 +248,4 @@ set_net_delay -min 0.000 -from [get_pins -compatibility_mode {*|u_control_fsm|so
 set_false_path -to [get_registers {processor:inst|clkin_s[0]}]
 set_false_path -to [get_registers {processor:inst|clkwatch_test_s[0]}]
 set_false_path -to [get_registers {processor:inst|clkin_ok_s[0]}]
+set_false_path -from [get_registers processor:inst|ext_trig_delay*]
