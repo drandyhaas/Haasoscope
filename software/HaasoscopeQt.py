@@ -145,7 +145,7 @@ class MainWindow(TemplateBaseClass):
         
         chanonboard = d.selectedchannel%HaasoscopeLibQt.num_chan_per_board
         theboard = HaasoscopeLibQt.num_board-1-int(d.selectedchannel/HaasoscopeLibQt.num_chan_per_board)
-        if trigboardport!="" and trigboardport!="auto" and trigboard.extclock:
+        if trigboard is not None and trigboard.extclock: # (the window is made before the trigger board is opened)
             if trigboard.histostosend != theboard: trigboard.set_histostosend(theboard)
 
         if d.havereadswitchdata:
@@ -478,6 +478,9 @@ class MainWindow(TemplateBaseClass):
         d.settriggertype(d.fallingedge)
 
     def decode(self):
+        if self.ui.decodeCheck.checkState() == QtCore.Qt.Checked and not HaasoscopeLibQt.enable_ripyl:
+            print("can't decode: ripyl isn't installed (get it from https://github.com/kevinpt/ripyl)")
+            self.ui.decodeCheck.setCheckState(QtCore.Qt.Unchecked)
         if self.ui.decodeCheck.checkState() != QtCore.Qt.Checked:
             # delete all previous labels
             for label in self.decodelabels:
@@ -644,13 +647,16 @@ class MainWindow(TemplateBaseClass):
         print("Handling closeEvent")
         self.timer.stop()
         self.timer2.stop()
-        if trigboardport!="": trigboard.cleanup()
-        d.cleanup()
-        if self.savetofile: self.outf.close()
-        if hasattr(self,"fftui"):
-            self.fftui.close()
-        if hasattr(self,"persistui"):
-            self.persistui.close()
+        # Each step on its own, so one that fails (like a board that has gone away) can't skip the rest: a record file
+        # left open is incomplete, and an FFT or persist window left open keeps the program running.
+        steps = [self.outf.close] if self.savetofile else []
+        steps += [getattr(self,w).close for w in ("fftui","persistui") if hasattr(self,w)]
+        if trigboard is not None: steps.append(trigboard.cleanup)
+        steps.append(d.cleanup)
+        for step in steps:
+            try: step()
+            except Exception: traceback.print_exc()
+        self.savetofile = False
 
     def stopacquisition(self):
         # Cleanly halt the acquisition timers (e.g. after a fatal serial/device error)
@@ -915,6 +921,7 @@ if __name__ == '__main__':
 
     script=""
     trigboardport = ""
+    trigboard = None # opened after the window is made, if -t<port> was given
     for a in sys.argv:
         if a[0] == "-":
             #print(a)
@@ -964,10 +971,16 @@ if __name__ == '__main__':
             print("Exiting now - failed setup_connections!")
             sys.exit(1)
         if trigboardport!="":
-            if trigboardport=="auto": trigboardport=d.trigserport
+            if trigboardport=="auto":
+                trigboardport=d.trigserport
+                if trigboardport=="":
+                    print("-tauto: no trigger board (CP2102 serial port) found - exiting!")
+                    d.cleanup()
+                    sys.exit(1)
             trigboard = HaasoscopeTrigLibQt.HaasoscopeTrig(trigboardport)
             if not trigboard.get_firmware_version():
                 print("couldn't get trigboard firmware version - exiting!")
+                d.cleanup()
                 sys.exit(1)
             trigboard.setrngseed()
             trigboard.set_prescale(1.0)

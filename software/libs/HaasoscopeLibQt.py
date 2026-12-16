@@ -36,12 +36,13 @@ except AttributeError:
     #print("Not on Linux?")
 if memac: print("On a Mac")
 
-enable_ripyl=False # set to True to use ripyl serial decoding... have to get it from https://github.com/kevinpt/ripyl and then install it first!
-if enable_ripyl:
-    import ripyl.util.plot as rplot
-    from collections import OrderedDict
+# Serial decoding (the Decode checkbox) uses ripyl, if it is installed: get it from https://github.com/kevinpt/ripyl
+try:
     import ripyl.streaming as stream
     import ripyl.protocol.uart as uart
+    enable_ripyl=True
+except Exception: # (not installed, or doesn't load on this Python)
+    enable_ripyl=False
 
 enable_fastusb=True # set to True to be able to use the fastusb2 writing
 if enable_fastusb:
@@ -389,7 +390,10 @@ class Haasoscope():
         if self.db: print("DAC level set for channel",chan,"to",level,"which is chan",chanonboard,"on board",theboard)
     
     def tellSPIsetup(self,what):
-        time.sleep(.01) #pause to make sure other SPI writng is done
+        # Firmware 28 and later queues each SPI write until the one before has finished (about 14 us, less than the
+        # next 3-byte command takes to arrive), so only older firmware needs these pauses.
+        spipause = self.minfirmwareversion<28
+        if spipause: time.sleep(.01) #pause to make sure other SPI writng is done
         self.ser.write(bytearray([131]))
         myb=bytearray.fromhex('06 10') #default    
         #SPIsenddata[14:8]=7'h08;//Common mode bias voltages
@@ -420,10 +424,11 @@ class Haasoscope():
         if what==30: myb=bytearray.fromhex('01 02') #multiplexed, with chA first
         if what==31: myb=bytearray.fromhex('01 06') #multiplexed, with chB first
         if what==32: myb=bytearray.fromhex('01 00') # not multiplexed output        
+        if what==40: myb=bytearray.fromhex('0a 5a') # software reset: all registers back to their power-on defaults
         self.ser.write(bytearray([myb[0]])) #write it!
         self.ser.write(bytearray([myb[1]])) #write it!
         print("tell SPI setup: 131 ",myb[0],myb[1])
-        time.sleep(.01) #pause to make sure other SPI writng is done
+        if spipause: time.sleep(.01) #pause to make sure other SPI writng is done
     
     # testBit() returns a nonzero result, 2**offset, if the bit at 'offset' is one.
     def testBit(self,int_type, offset):
@@ -442,9 +447,9 @@ class Haasoscope():
         mask = 1 << offset
         return(int_type ^ mask)
   
-    def sendi2c(self,whattosend,board=200):
+    def sendi2c(self,whattosend,board=200,wait=.02): # wait: pause before and after (see resetchips for a shorter one)
         db2=False
-        time.sleep(.02)
+        time.sleep(wait)
         myb=bytearray.fromhex(whattosend)
         self.ser.write(bytearray([136]))
         if db2: print(" sendi2c: 136")
@@ -460,7 +465,7 @@ class Haasoscope():
         self.ser.write(bytearray([int(board)])) #200 (default) will address message to all boards, otherwise only the given board ID will listen
         if db2: print(board,"\n")
         if self.db or db2: print("Tell i2c:","bytestosend:",datacounttosend," and address/data:",whattosend,"for board",board)
-        time.sleep(.02)
+        time.sleep(wait)
     
     def setupi2c(self):
         self.sendi2c("20 00 00") #port A on IOexp 1 are outputs
@@ -477,6 +482,96 @@ class Haasoscope():
             self.sendi2c("21 0d ff") #port B on IOexp 2 enable pull-up resistors!
             #print "portB on IOexp2 are inputs now"
         #print "initialized all i2c ports and set to starting values"
+
+    def setupadcs(self):
+        self.tellSPIsetup(0) #0.9V CM but not connected
+        self.tellSPIsetup(11) #offset binary output
+        self.tellSPIsetup(22) #20:50 #22:150 #24:300 Ohm termination ChA
+        self.tellSPIsetup(23) #21:50 #23:150 #25:300 Ohm termination ChB
+        #self.tellSPIsetup(30) # multiplexed output
+        self.tellSPIsetup(32) # non-multiplexed output (less noise)
+
+    def resetchips(self):
+        # Put the settings of the board's own chips back to their power-on state, before setting them up. Unlike the
+        # FPGA's, they survive a reflash of the FPGA and a restart of this program, so a stray write (from a garbled
+        # command: a lost byte can turn a data byte into a 131 or 136, and the bytes after it into its arguments)
+        # would otherwise last until the board's power is cycled. Both have happened: ADCs that sent only 255s, and a
+        # port expander switched to its other register layout (BANK=1), so that the LEDs stopped updating.
+        self.tellSPIsetup(40) # the ADCs: a software reset puts all their registers back to their defaults
+        time.sleep(0.001)
+        wait = 0.001 if self.minfirmwareversion>=27 else .02 # (27+ queues an I2C write, which takes ~0.1 ms at 400 kHz)
+        for chip in ("20","21"): # the MCP23017 port expanders, all boards at once
+            # IOCON first at 0x05, where it is if a stray write set BANK=1 (else 0x05 is GPINTENB, also 0 at power-on);
+            # then IOCON at 0x0a, the input polarities, the interrupt-on-change enables (0x05 again: in BANK=1 the LED
+            # updates land in it) and the pull-ups
+            for reg in ("05","0a","02","03","04","05","0c","0d"):
+                self.sendi2c(chip+" "+reg+" 00", wait=wait)
+
+    def readi2c(self,chip,reg,board):
+        # (firmware 27+) Read a register of an I2C chip on a board, or None if no answer came. A 146 answers with what
+        # the board's previous I2C read got (a read takes a while), so ask twice.
+        self.ser.write(bytearray([53, board])) # make the board active (its answer then comes through the others)
+        r = b""
+        for i in range(2):
+            self.ser.reset_input_buffer()
+            self.ser.write(bytearray([146, chip, reg, board]))
+            r = self.ser.read(1)
+            time.sleep(0.005)
+        return r[0] if len(r)==1 else None
+
+    def badchips(self):
+        # The board chips that didn't come up as set, where the firmware lets us check: a list of descriptions.
+        bad = []
+        if self.minfirmwareversion>=27: # the port expanders: their layout (IOCON) and port A as outputs (IODIRA)
+            for b in range(num_board):
+                for chip in (0x20,0x21):
+                    iocon, iodira = self.readi2c(chip,0x0a,b), self.readi2c(chip,0x00,b)
+                    if iocon!=0 or iodira!=0: bad.append("board %d port expander 0x%02x (IOCON %s, IODIRA %s, expect 0 and 0)"%(b,chip,iocon,iodira))
+            self.ser.write(bytearray([53, num_board-1])) # (the last board active again, as getfirmwareversion left it)
+        if self.minfirmwareversion>=25: bad += self.badadcs()
+        return bad
+
+    def badadcs(self):
+        # (firmware 25+) With the ADCs' test pattern on, every channel shows a ramp: it rises by the same step every
+        # sample (how big depends on the settings) and wraps around. Take one event from each board that way, over
+        # serial, and list the channels that don't (like an ADC that sends only 255s).
+        bad = []
+        self.tellSPIsetup(10) # test pattern on
+        if self.downsample!=0: self.telldownsample(0)
+        self.ser.write(bytearray([100])) # arm: the rolling trigger, or the ramp itself, triggers within 0.2 s
+        self.requesttime = time.time()
+        time.sleep(0.3)
+        for b in range(num_board):
+            self.ser.write(bytearray([153,b]))
+            ev, logic = self.read_serial_checked(b)
+            if not ev: # no event: can't tell (and the board may still be waiting for a trigger)
+                print("board",b,"sent no event for the ADC check")
+                self.boarddeaf[b] = self.requesttime + self.boardwaitlimit()
+                continue
+            n = len(ev)//num_chan_per_board
+            if n<300: continue # (too few samples to be sure of a wrap)
+            for c in range(num_chan_per_board):
+                x = np.frombuffer(ev[c*n+1:(c+1)*n],dtype=np.uint8).astype(int) # (from the second sample)
+                steps = np.diff(x)
+                rises = steps[steps > -64] # (the others are the wraps)
+                values, counts = np.unique(rises, return_counts=True)
+                step = values[np.argmax(counts)] if len(rises) else 0
+                if len(rises)==len(steps) or step<=0 or np.mean(rises==step)<0.9:
+                    bad.append("board %d ADC channel %d (test pattern: %s ...)"%(b,c,' '.join(str(v) for v in x[:8])))
+        self.waitforboardidle() # (if a board sent nothing)
+        self.tellSPIsetup(11) # test pattern off
+        if self.downsample!=0: self.telldownsample(self.downsample)
+        return bad
+
+    def checkboards(self):
+        # Check that the board chips came up as set, and if not, reset them and set them up once more.
+        bad = self.badchips()
+        if bad:
+            print("not as set up:", "; ".join(bad), "- resetting and setting up the board chips again")
+            self.resetchips(); self.setupadcs(); self.setupi2c()
+            bad = self.badchips()
+            if bad: print("WARNING: still not as set up:", "; ".join(bad), "- try cycling the board's power")
+        return not bad
             
     def setdac(self,chan,val,board):        
         if chan==0: c="50"
@@ -902,7 +997,8 @@ class Haasoscope():
             )
         #print json.dumps(c,indent=4)
         fname = "calib/calib_"+self.uniqueID[board]+".json.txt"
-        json.dump(c,open(fname,'w'),indent=4)
+        with open(fname+".tmp",'w') as f: json.dump(c,f,indent=4) # (then replace the old file, so a crash part way
+        os.replace(fname+".tmp",fname)                             #  through can't leave a cut-off calibration)
         print("wrote",fname)
     
     def readcalib(self):
@@ -919,30 +1015,43 @@ class Haasoscope():
         print("reading calibrations for board",board,", channels",sc,"-",sc+4)
         fname = "calib/calib_"+self.uniqueID[board]+".json.txt"
         try:
-            c = json.load(open(fname))
-            print("read",fname)
-            assert c['boardID']==self.uniqueID[board]
-            self.lowdaclevel[sc : sc+4] = c['lowdaclevels']
-            self.highdaclevel[sc : sc+4] = c['highdaclevels']
-            self.lowdaclevelsuper[sc : sc+4] = c['lowdaclevelssuper']
-            self.highdaclevelsuper[sc : sc+4] = c['highdaclevelssuper']
-            self.lowdaclevelac[sc : sc+4] = c['lowdaclevelsac']
-            self.highdaclevelac[sc : sc+4] = c['highdaclevelsac']
-            self.lowdaclevelsuperac[sc : sc+4] = c['lowdaclevelssuperac']
-            self.highdaclevelsuperac[sc : sc+4] = c['highdaclevelssuperac']
-            if "firmwareversion" in c:
-                print("calib was written using firmware version",c["firmwareversion"])
-            else:
-                print("calib was written using unknown firmware version")
-            self.setdacvalues(sc) #and use the new levels right away
+            with open(fname) as f: c = json.load(f)
         except IOError:
             print("No calib file found for board",board,"at file",fname)
             self.setdacvalues(sc) #will load in defaults
+            return
+        except ValueError as e: # a cut-off or otherwise broken file
+            print("Can't read calib file",fname,"("+str(e)+") - using the default levels for board",board)
+            self.setdacvalues(sc)
+            return
+        print("read",fname)
+        # check everything before using any of it, so a bad file leaves all of the board's levels at their defaults
+        names = [('lowdaclevel','lowdaclevels'), ('highdaclevel','highdaclevels'), ('lowdaclevelsuper','lowdaclevelssuper'),
+                 ('highdaclevelsuper','highdaclevelssuper'), ('lowdaclevelac','lowdaclevelsac'), ('highdaclevelac','highdaclevelsac'),
+                 ('lowdaclevelsuperac','lowdaclevelssuperac'), ('highdaclevelsuperac','highdaclevelssuperac')]
+        try:
+            if not isinstance(c,dict) or c.get('boardID')!=self.uniqueID[board]:
+                raise ValueError("it isn't for this board")
+            levels = {}
+            for attr,key in names:
+                if key not in c: raise ValueError("it has no "+key)
+                levels[attr] = np.array(c[key],dtype=float)
+                if levels[attr].shape!=(num_chan_per_board,): raise ValueError(key+" doesn't have "+str(num_chan_per_board)+" levels")
+        except (ValueError,TypeError) as e:
+            print("Can't use calib file",fname,"("+str(e)+") - using the default levels for board",board)
+            self.setdacvalues(sc)
+            return
+        for attr,key in names: getattr(self,attr)[sc : sc+num_chan_per_board] = levels[attr]
+        if "firmwareversion" in c:
+            print("calib was written using firmware version",c["firmwareversion"])
+        else:
+            print("calib was written using unknown firmware version")
+        self.setdacvalues(sc) #and use the new levels right away
     
     def decode(self):
         if not enable_ripyl:
-            print("ripyl not enabled - install it and then set enable_ripyl to True at the top of HaasoscopeLibQt.py")
-            return
+            print("can't decode: ripyl isn't installed (get it from https://github.com/kevinpt/ripyl)")
+            return [],[],[]
         raw_samples = self.xydata[self.selectedchannel][1] #ydata
         sample_period = (1e-6/self.clkrate)*pow(2,self.downsample)
         txd = stream.samples_to_sample_stream(raw_samples, sample_period)
@@ -1529,8 +1638,10 @@ class Haasoscope():
     adaptretries = 0
     adaptlevels = (0, 25, 100, 400) # the serialdelaytimerwait values it chooses among
     adaptlevel = 0 # index of the current one in adaptlevels
-    adaptseen = None # {level index: retry rate seen there}
+    adaptseen = None # {level index: (windows, their summed retry rates)} seen there since it last forgot
     adaptnwindows = 0
+    adaptbad = 0 # windows in a row at the current level with many retries
+    adaptforget = 20 # windows after which it forgets what it saw, and tries full speed again
     requesttime = 0. # when the last event request was sent
 
     def boardwaitlimit(self):
@@ -1583,26 +1694,32 @@ class Haasoscope():
         # slowing the output down costs time on every event, a retry costs about two events' time plus the idle
         # waits. A host that can't keep up (slow machine or USB-serial driver) has many retries at full speed, and
         # gets slowed down for as long as that pays; bytes lost to host-side stalls don't depend on the board's
-        # pace, so then it stays fast. Now and then it forgets what it saw and tries full speed again.
+        # pace, so then it stays fast. One bad window (a short stall of the host) doesn't slow it down: that takes two
+        # in a row, and each pace is judged by its average over all its windows. Every adaptforget windows it forgets
+        # what it saw and tries full speed again.
         self.adaptevents += 1
         if self.adaptevents < self.adaptwindow: return
         rate = self.adaptretries/self.adaptevents
         self.adaptevents = 0
         self.adaptretries = 0
         self.adaptnwindows += 1
-        if self.adaptseen is None or self.adaptnwindows%100 == 0: self.adaptseen = {}
+        if self.adaptseen is None or self.adaptnwindows%self.adaptforget == 0: self.adaptseen = {}
         i = self.adaptlevel
-        self.adaptseen[i] = rate
+        nwin, summed = self.adaptseen.get(i, (0, 0.))
+        self.adaptseen[i] = (nwin+1, summed+rate)
+        self.adaptbad = self.adaptbad+1 if rate > 0.1 else 0
         nbytes = self.num_bytes*(1.25 if self.dologicanalyzer else 1.)
         tevent = nbytes*11./self.brate
-        def cost(j): # time lost per event at level j: the throttle, plus the retries seen there
-            return (nbytes/32.)*2e-6*self.adaptlevels[j] + self.adaptseen[j]*(2*tevent+2*self.serialidle)
+        def cost(j): # time lost per event at level j: the throttle, plus the retries seen there (on average)
+            nwin, summed = self.adaptseen[j]
+            return (nbytes/32.)*2e-6*self.adaptlevels[j] + summed/nwin*(2*tevent+2*self.serialidle)
         helped = i==0 or i-1 not in self.adaptseen or cost(i) < cost(i-1) # did the last slow-down pay off?
-        if rate > 0.1 and helped and i+1 < len(self.adaptlevels) and i+1 not in self.adaptseen: new = i+1 # many retries: try slower
+        if self.adaptbad >= 2 and helped and i+1 < len(self.adaptlevels) and i+1 not in self.adaptseen: new = i+1 # many retries: try slower
         elif 0 not in self.adaptseen: new = 0 # (just forgot what it saw) try full speed again
         else: new = min(self.adaptseen, key=cost)
         if new != i:
             self.adaptlevel = new
+            self.adaptbad = 0
             self.serialdelaytimerwait = self.adaptlevels[new]
             print("retried", round(100*rate,1), "% of events: changing serial delay to", self.serialdelaytimerwait)
             self.tellserialdelaytimerwait()
@@ -1936,15 +2053,12 @@ class Haasoscope():
             self.settriggertime(self.triggertimethresh)
             if self.minfirmwareversion>=25 and self.adaptiveserialdelay:
                 self.serialdelaytimerwait = 0 # events are checksummed and re-requested: start at full speed, and slow down only if this host needs it (adapt_serial_delay)
-                self.adaptlevel = 0; self.adaptseen = None; self.adaptevents = 0; self.adaptretries = 0
+                self.adaptlevel = 0; self.adaptseen = None; self.adaptevents = 0; self.adaptretries = 0; self.adaptbad = 0
             self.tellserialdelaytimerwait()
-            self.tellSPIsetup(0) #0.9V CM but not connected
-            self.tellSPIsetup(11) #offset binary output
-            self.tellSPIsetup(22) #20:50 #22:150 #24:300 Ohm termination ChA
-            self.tellSPIsetup(23) #21:50 #23:150 #25:300 Ohm termination ChB
-            #self.tellSPIsetup(30) # multiplexed output
-            self.tellSPIsetup(32) # non-multiplexed output (less noise)
+            self.resetchips() # the board chips' own settings back to their power-on state first (see resetchips)
+            self.setupadcs()
             self.setupi2c() # sets all ports to be outputs
+            self.checkboards() # and check they came up as set (over serial, so before USB2 is switched on)
             if self.dofastusb: self.toggle_fastusb()
             self.toggledousb() # switch to USB2 connection for readout of events, if available
             self.xydata=np.empty([int(num_chan_per_board*num_board),2,int(self.num_samples-1)],dtype=float)
