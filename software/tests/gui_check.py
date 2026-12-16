@@ -8,10 +8,14 @@ usage: python gui_check.py PORT
 - Turning a channel's trigger off, hiding another channel and selecting the first again leaves its trigger off.
 - Oversampling and over-oversampling clicks on channels 0 and 1: the merged channels are hidden and stop triggering,
   the checkboxes show what the library did.
+- Recording to file (h5, then csv) while the timebase, oversampling and resampling change: the times saved for each
+  event (in ns) are its own, and match the sample periods saved with it. Zooming in (a negative downsample, display
+  only) changes nothing in the file.
 - The once-a-second info panel updates; after a (simulated) serial error the GUI quits with exit code 1.
 Only serial readout: USB2 ports are not opened.
 """
-import os, sys, time, runpy, tempfile
+import os, sys, time, runpy, tempfile, shutil
+import numpy as np, h5py
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 port = sys.argv[1]
 sw = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -69,7 +73,7 @@ def exec_(app):
              ('channel 1, untick oversampling', lambda: (ui.chanBox.setValue(1), ui.oversampCheck.click()), [1, 0, 0, 0], '1101', 0, 0),
              ('channel 0, untick oversampling', lambda: (ui.chanBox.setValue(0), ui.oversampCheck.click()), [0, 0, 0, 0], '1111', 0, 0)]
     def run(i=0):
-        if i >= len(steps): panel(); return
+        if i >= len(steps): recording(); return
         tag, act, dov, shown, box, obox = steps[i]
         act()
         def after():
@@ -78,6 +82,51 @@ def exec_(app):
                   f'{tag}: dooversample {got[0]}, lines shown {got[1]}, triggering {got[2]}, boxes {got[3]} {got[4]}')
             run(i + 1)
         QtCore.QTimer.singleShot(700, after) # (a few events in between)
+    def recording():
+        print('recording:')
+        st['dir'] = tempfile.mkdtemp(); os.chdir(st['dir']) # (the GUI writes its files to the current folder)
+        win.doh5 = True; win.record()
+        acts = [lambda: None, lambda: ui.oversampCheck.click(), lambda: ui.resampBox.setValue(2), # (on channel 0)
+                lambda: ui.resampBox.setValue(0), lambda: ui.oversampCheck.click(),
+                lambda: (win.timefast(), win.timefast()), lambda: (win.timeslow(), win.timeslow()), # downsample -2 (zoom: the
+                lambda: win.timeslow(), lambda: win.timefast()] # display's unit becomes ns), 0, then 1 and 0
+        st['marks'] = []
+        def run(i=0):
+            if i >= len(acts): win.record(); checkh5(); return
+            st['marks'].append(win.nevents); acts[i](); QtCore.QTimer.singleShot(1000, lambda: run(i + 1)) # (a few events each)
+        run()
+    def checkh5():
+        fname = [f for f in os.listdir('.') if f.endswith('.h5')][0]
+        bad = nx = 0; periods = set(); zoomed = []; z0, z1 = st['marks'][5], st['marks'][7] # (zoomed in and back)
+        with h5py.File(fname, 'r') as f:
+            for k in sorted((k for k in f.keys() if k.isdigit()), key=int):
+                ds = f[k]
+                if ds.ndim == 3: x = ds[:, 0, :]; nx += 1 # (this event's times; later events without them use these)
+                if z0 <= int(k) < z1: zoomed.append(ds.ndim == 3)
+                sp = ds.attrs['sample_periods']
+                periods.add(round(float(sp[0]), 3))
+                for c in range(len(sp)):
+                    bad += abs(np.median(np.diff(x[c])) / sp[c] - 1) > 0.01
+            nev = len([k for k in f.keys() if k.isdigit()])
+        check(bad == 0 and {16.0, 8.0, 4.0, 2.0} <= periods,
+              f'h5: {nev} events, times saved with {nx} of them; times not matching the saved sample period: {bad}; '
+              f'channel 0 periods seen {sorted(periods)} ns')
+        check(len(zoomed) > 0 and not any(zoomed), f'h5: {len(zoomed)} events while zoomed in and back: times saved again with {sum(zoomed)}')
+        win.doh5 = False; win.record(); ui.oversampCheck.click() # csv, with channel 0 oversampled for a while
+        QtCore.QTimer.singleShot(1500, lambda: (ui.oversampCheck.click(), QtCore.QTimer.singleShot(1000, checkcsv)))
+    def checkcsv():
+        win.record()
+        fname = [f for f in os.listdir('.') if f.endswith('.csv')][0]
+        ev = {}
+        for line in open(fname):
+            p = line.split(',')
+            if len(p) > 6: ev.setdefault(p[0], {})[int(p[2])] = float(p[4]) # event: {channel: sample period}
+        bad = sum(1 for chans in ev.values() for c, sp in chans.items() # (channel 2 is hidden while channel 0 is oversampled)
+                  if sp != (4.0 if c == 0 and 2 not in chans else 8.0))
+        nover = sum(1 for chans in ev.values() if 2 not in chans)
+        check(bad == 0 and nover > 0, f'csv: {len(ev)} events ({nover} with channel 0 oversampled); wrong sample periods: {bad}')
+        os.chdir(sw); shutil.rmtree(st['dir'], ignore_errors=True)
+        panel()
     def panel():
         st['panel'] = 0; st['t0'] = time.time(); st['n0'] = win.nevents
         QtCore.QTimer.singleShot(4000, error)

@@ -1,6 +1,6 @@
 """Checks of the board's firmware over raw serial (no library), on a lone board.
 
-usage: python firmware_checks.py PORT [all|i2c|reset|clock|spi|coincidence|slowadc ...]
+usage: python firmware_checks.py PORT [all|i2c|reset|clock|spi|coincidence|slowadc|args ...]
 
   i2c     (v27+) bursts of host I2C writes (to the first MCP23017's DEFVALA register, which the board does not use)
           and of gain toggles (134), each checked by reading the register back; the LED blinker still gets written.
@@ -10,6 +10,8 @@ usage: python firmware_checks.py PORT [all|i2c|reset|clock|spi|coincidence|slowa
           (the ADCs' test pattern on, then off again).
   coincidence (v28+) self-trigger coincidences (148/149/150) on the ADCs' test pattern, which fires all 4 channels at once.
   slowadc (v28+) the number of slow-ADC samples (120) is limited to 1-2047, so 0 or too many can't hang the board.
+  args    (v29+) the number of samples to send (122) and the trigger point (121) are clamped whole: too big an
+          argument gives the most there is, not what is left of it in 13 bits (8200 samples were 8 before).
 
 Every check prints what it found and OK or FAIL; a check needing newer firmware than the board's is skipped. The
 board is left in its 147 (reset) state, with ID 0: start the GUI (or the library's init) afterwards.
@@ -162,6 +164,26 @@ if wanted('slowadc', 28):
         cmd(120, a, b); time.sleep(0.01)
         ser.reset_input_buffer(); cmd(110); time.sleep(0.1 + n * 2e-5); r = readall(); vv = version()
         check(len(r) == 2 * n and vv == v, f'120 {a} {b}: {len(r)} bytes (expect {2 * n}), then version {vv}')
+
+if wanted('args', 29):
+    for a, b, n in [(2, 0, 512), (0x20, 0x00, 8192), (0x20, 0x08, 8192), (0xff, 0xff, 8192)]:
+        cmd(122, a, b); time.sleep(0.01); r = event()
+        check(len(r) == 4 * n, f'122 {a} {b} ({256 * a + b} samples): an event of {len(r)} bytes (expect {4 * n})')
+    # The trigger point (121) is where the trigger lands in the event: triggering on the ADCs' test pattern (a ramp
+    # that wraps every 128 samples), it sets where the ramp wraps in the event, mod 128 samples.
+    cmd(122, 0, 0); cmd(131, 6, 0x50); cmd(102); cmd(129, 0, 0); time.sleep(0.02) # all samples, normal triggering
+    def wrapphase(tp):
+        cmd(121, tp >> 8, tp & 255); time.sleep(0.01)
+        for i in range(3): # (now and then the first event in normal triggering doesn't come)
+            r = event(); ch = r[:len(r) // 4]
+            w = [i for i in range(1, len(ch)) if ch[i] < ch[i - 1] - 64]
+            if w: return w[0] % 128
+    top, big, wrapped = wrapphase(8176), wrapphase(9000), wrapphase(9000 % 8192)
+    check(top is not None and big == top and wrapped != top,
+          f'121 9000 lands where 121 8176 (the most) does: ramp wraps at {big} and {top} (mod 128), not at {wrapped} as 121 808 does')
+    low, four = wrapphase(8192 + 2), wrapphase(4)
+    check(low is not None and low == top and four != top, f'121 8194 is the most too, not 2 (or 4): wraps at {low}, not {four}')
+    version(); cmd(131, 6, 0x10); time.sleep(0.02) # (147 resets the trigger settings) test pattern off
 
 cmd(0); drain()
 print('all checks OK' if nfail == 0 else f'{nfail} checks FAILED')
