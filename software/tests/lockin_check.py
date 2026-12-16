@@ -1,0 +1,67 @@
+"""Check of the board's lock-in sums (firmware 27+, command 138) against the same sums done here on the event itself,
+on a lone board.
+
+usage: python lockin_check.py PORT
+
+The library's init sets the channels' offsets first, then everything is raw serial. The ADCs' test pattern (a ramp on
+every channel) is the signal, as without an input the channels are nearly flat and the sums are all 0. After a 147
+reset the event is the whole RAM, 4 x 8192 samples, from the same start address the lock-in used; the 16 bytes ahead
+of it are the lock-in results: r1 and r2 (signed) and the means of channels 2 and 3.
+Only serial readout: USB2 ports are not opened. The board is left in its 147 (reset) state.
+"""
+import os, sys, time, io, contextlib
+import numpy as np
+sw = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, sw); os.chdir(sw)
+import libs.HaasoscopeLibQt as H
+
+port = sys.argv[1]
+d = H.Haasoscope(); d.serport = port
+d.openusbports = lambda: False # serial readout only
+with contextlib.redirect_stdout(io.StringIO()):
+    ok = d.setup_connections() and d.init()
+if not ok: print('could not set up the board'); sys.exit(1)
+if d.minfirmwareversion < 27: print('needs firmware 27+ (lock-in over all 8192 samples)'); sys.exit(1)
+ser = d.ser
+N = 8192
+nfail = 0
+def cmd(*b): ser.write(bytes(b))
+def readn(n):
+    r = b''
+    while len(r) < n:
+        c = ser.read(n - len(r))
+        if not c: break
+        r += c
+    return r
+def s32(x): return x - 2**32 if x >= 2**31 else x
+
+cmd(100); time.sleep(0.05); ser.reset_input_buffer()
+cmd(147); print('firmware', ser.read(1)[0])
+cmd(124, 2) # downsample 2 (the software's lock-in minimum)
+cmd(131, 6, 0x50); time.sleep(0.02) # the ADCs' test pattern
+for shift in (100, 977):
+    cmd(138, shift >> 8, shift & 255)
+    for attempt in range(5): # (the serial line can lose bytes: then just take another event)
+        time.sleep(0.05); ser.reset_input_buffer()
+        cmd(100); time.sleep(0.3); cmd(10) # rolling trigger: an event within 0.2 s
+        r = readn(16 + 4 * N)
+        if len(r) == 16 + 4 * N: break
+        time.sleep(0.3)
+    else: print(f'  FAIL  shift {shift}: no complete event'); nfail += 1; continue
+    b = np.frombuffer(r, dtype=np.uint8)
+    f = [int.from_bytes(r[i:i + 4], 'little') for i in range(0, 16, 4)]
+    r1, r2, m2, m3 = s32(f[0]), s32(f[1]), f[2], f[3]
+    c2 = b[16 + 2 * N:16 + 3 * N].astype(np.int64); c3 = b[16 + 3 * N:16 + 4 * N].astype(np.int64)
+    om2, om3 = int(c2.sum()) // N, int(c3.sum()) // N
+    k = np.arange(shift + 1, N - shift)
+    or1 = int(((c2[k] - om2) * (c3[k] - om3)).sum())
+    or2 = int(((c2[k] - om2) * (c3[k - shift] - om3)).sum())
+    ok = (m2, m3, r1, r2) == (om2, om3, or1, or2) and r1 != 0 and r2 != 0
+    nfail += not ok
+    print(f'  {"OK  " if ok else "FAIL"}  shift {shift}: means board {m2} {m3}, here {om2} {om3} | r1 board {r1}, '
+          f'here {or1} | r2 board {r2}, here {or2} (channel 2, 3 rms {c2.std():.1f}, {c3.std():.1f})')
+cmd(138, 0, 0); cmd(124, 0); cmd(131, 6, 0x10); time.sleep(0.05) # (test pattern off)
+cmd(147); time.sleep(0.05); ser.reset_input_buffer()
+ser.close()
+print('all checks OK' if nfail == 0 else f'{nfail} checks FAILED')
+sys.exit(1 if nfail else 0)

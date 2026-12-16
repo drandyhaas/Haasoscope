@@ -1,0 +1,102 @@
+"""Check of the GUI (HaasoscopeQt.py) on a lone board, run offscreen, clicking through it like a user.
+
+usage: python gui_check.py PORT
+
+- It starts with a busy USB2 port (the board's own serial port, already open by then: so no FT232H is opened), and a
+  -script that changes settings in the library (auto rearm on, time over threshold 50).
+- After startup the controls show the library's settings (offset level, highres, auto rearm, time over threshold, USB2).
+- Turning a channel's trigger off, hiding another channel and selecting the first again leaves its trigger off.
+- Oversampling and over-oversampling clicks on channels 0 and 1: the merged channels are hidden and stop triggering,
+  the checkboxes show what the library did.
+- The once-a-second info panel updates; after a (simulated) serial error the GUI quits with exit code 1.
+Only serial readout: USB2 ports are not opened.
+"""
+import os, sys, time, runpy, tempfile
+os.environ["QT_QPA_PLATFORM"] = "offscreen"
+port = sys.argv[1]
+sw = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, sw); os.chdir(sw)
+import libs.HaasoscopeLibQt as L
+orig_init = L.Haasoscope.__init__
+def init(self, *a, **k):
+    orig_init(self, *a, **k); self.usbport = [port] # a USB2 port that will be busy (and no USB2 autodetect)
+L.Haasoscope.__init__ = init
+from pyqtgraph.Qt import QtCore, QtWidgets
+from serial import SerialException
+script = os.path.join(tempfile.mkdtemp(), 'gui_check_script.py')
+with open(script, 'w') as f: f.write('d.toggleautorearm()\nd.settriggertime(50)\n')
+nfail = 0
+def check(ok, text):
+    global nfail
+    nfail += not ok
+    print(('  OK    ' if ok else '  FAIL  ') + text, flush=True)
+
+orig_exec = QtWidgets.QApplication.exec_
+def exec_(app):
+    g = sys.modules['__main__'].__dict__ # the GUI script's globals (runpy runs it as __main__)
+    win, d = g['win'], g['d']; ui = win.ui
+    st = dict(panel=0)
+    def poll(): # drawtext fills the text browser once a second: count it, clearing it each time
+        if ui.textBrowser.toPlainText(): st['panel'] += 1; ui.textBrowser.clear()
+    pt = QtCore.QTimer(); pt.timeout.connect(poll); pt.start(50); st['pt'] = pt
+    def lines(): return ''.join('1' if win.lines[c].isVisible() else '0' for c in range(4))
+    def trigs(): return ''.join(str(int(x)) for x in d.trigsactive[:4])
+    def startup():
+        print('startup (with a busy USB2 port, and a -script):')
+        for name, box, lib in [('offset level', ui.dacBox.value(), int(d.chanlevel[d.selectedchannel])),
+                               ('highres', ui.highresCheck.isChecked(), bool(d.dohighres)),
+                               ('auto rearm', ui.autorearmCheck.isChecked(), bool(d.autorearm)),
+                               ('time over threshold', ui.totBox.value(), d.triggertimethresh),
+                               ('USB2', ui.usb2Check.isChecked(), bool(d.dousb))]:
+            check(box == lib, f'{name}: control shows {box}, library has {lib}')
+        check(d.autorearm and d.triggertimethresh == 50, 'the -script ran')
+        d.toggleautorearm(); win.showboardstate() # (auto rearm off again)
+        print('channel triggers:')
+        ui.chanBox.setValue(0); ui.trigchanonCheck.click() # channel 0: stop triggering on it
+        ui.chanBox.setValue(1); ui.chanonCheck.click() # channel 1: hide it
+        ui.chanBox.setValue(0) # back to channel 0
+        check(trigs() == '0011' and not ui.trigchanonCheck.isChecked() and lines() == '1011',
+              f'channel 0 trigger off, channel 1 hidden, back to channel 0: triggering {trigs()}, lines shown {lines()}')
+        ui.chanBox.setValue(1); ui.chanonCheck.click(); ui.chanBox.setValue(0); ui.trigchanonCheck.click() # (undo)
+        check(trigs() == '1111' and lines() == '1111', f'undone: triggering {trigs()}, lines shown {lines()}')
+        print('oversampling:')
+        run()
+    steps = [('tick oversampling on channel 0', lambda: ui.oversampCheck.click(), [1, 0, 0, 0], '1101', 1, 0),
+             ('channel 1, tick oversampling', lambda: (ui.chanBox.setValue(1), ui.oversampCheck.click()), [1, 1, 0, 0], '1100', 1, 0),
+             ('channel 0, tick over-oversampling', lambda: (ui.chanBox.setValue(0), ui.overoversampCheck.click()), [9, 1, 0, 0], '1000', 1, 1),
+             ('untick oversampling (refused while over-)', lambda: ui.oversampCheck.click(), [9, 1, 0, 0], '1000', 1, 1),
+             ('untick over-oversampling', lambda: ui.overoversampCheck.click(), [1, 1, 0, 0], '1100', 1, 0),
+             ('channel 1, untick oversampling', lambda: (ui.chanBox.setValue(1), ui.oversampCheck.click()), [1, 0, 0, 0], '1101', 0, 0),
+             ('channel 0, untick oversampling', lambda: (ui.chanBox.setValue(0), ui.oversampCheck.click()), [0, 0, 0, 0], '1111', 0, 0)]
+    def run(i=0):
+        if i >= len(steps): panel(); return
+        tag, act, dov, shown, box, obox = steps[i]
+        act()
+        def after():
+            got = (list(map(int, d.dooversample[:4])), lines(), trigs(), int(ui.oversampCheck.isChecked()), int(ui.overoversampCheck.isChecked()))
+            check(got == (dov, shown, shown, box, obox),
+                  f'{tag}: dooversample {got[0]}, lines shown {got[1]}, triggering {got[2]}, boxes {got[3]} {got[4]}')
+            run(i + 1)
+        QtCore.QTimer.singleShot(700, after) # (a few events in between)
+    def panel():
+        st['panel'] = 0; st['t0'] = time.time(); st['n0'] = win.nevents
+        QtCore.QTimer.singleShot(4000, error)
+    def error():
+        el = time.time() - st['t0']
+        print('running:')
+        check(st['panel'] >= el - 2 and win.timer.isActive(),
+              f'info panel updated {st["panel"]} times in {el:.1f} s; {win.nevents - st["n0"]} events; acquiring {win.timer.isActive()}')
+        def fail(): raise SerialException('simulated serial failure')
+        d.getchannels = fail
+        QtCore.QTimer.singleShot(5000, lambda: QtWidgets.QApplication.exit(7)) # (still running 5 s after the error)
+    QtCore.QTimer.singleShot(2500, startup)
+    return orig_exec()
+QtWidgets.QApplication.exec_ = exec_
+
+sys.argv = ['HaasoscopeQt.py', '-p' + port, '-script' + script] # (-script also makes it quit with code 1 on an error)
+code = None
+try: runpy.run_path(os.path.join(sw, 'HaasoscopeQt.py'), run_name='__main__')
+except SystemExit as e: code = e.code
+check(code == 1, f'after a serial error the GUI quit with exit code {code} (expect 1)')
+print('all checks OK' if nfail == 0 else f'{nfail} checks FAILED')
+os._exit(1 if nfail else 0) # (without waiting for Qt's teardown)
