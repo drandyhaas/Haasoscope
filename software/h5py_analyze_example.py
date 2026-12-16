@@ -21,9 +21,11 @@ for evtindex in range(0,nevents):
     nsamples=data.shape[-1]
     lendatashape=len(data.shape)
     etime=data.attrs.get("time")
+    # also: data.attrs "sample_periods" (ns between samples, for each channel), "trigger_position" (ns), "num_samples"
     for chan in range(0,4):
         if lendatashape == 3:
-            xdata = data[chan][0]
+            xdata = data[chan][0] # the times in ns (in files from before 2026-12, in the display's unit: ns, us or ms)
+            # (events whose times didn't change since the previous one only store y data: reuse the last xdata)
             ydata = data[chan][1]
             print(evtindex,"event",evtnum,"time",etime,"nsamp",nsamples,"chan",chan,xdata,ydata)
         elif lendatashape == 2:

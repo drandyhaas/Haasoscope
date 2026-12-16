@@ -527,6 +527,7 @@ class MainWindow(TemplateBaseClass):
                 self.ui.statusBar.showMessage("could not open record file: "+fname)
                 return
             self.savetofile = True
+            self.savedx = None # a new file starts with the times
             self.ui.statusBar.showMessage("now recording to file: "+fname)
             self.ui.actionRecord.setText("Stop recording")
         else: # stop recording
@@ -771,19 +772,28 @@ class MainWindow(TemplateBaseClass):
         # (no app.processEvents() here: the 0 ms timer already goes back to the event loop after every frame, and
         # processing events in here, with _busy set, made the once-a-second drawtext timer return without doing anything)
 
-    oldxscale=0
+    def sampleperiod(self,chan): # the time between the samples saved for a channel, in ns
+        period = 1000.0*pow(2,max(d.downsample,0))/d.clkrate # (a negative downsample only zooms the display: the board samples at full speed)
+        if d.dooversample[chan]==1: period/=2. # two ADCs interleaved
+        elif d.dooversample[chan]==9: period/=4. # four ADCs interleaved
+        if d.sincresample>0: period/=d.sincresample
+        return period
+
+    savedx=None # the times (x data) last saved to the h5 file
     def dosavetofile(self):
         time_s=str(time.time())
         if self.doh5:
             datatosave=d.xydata[:,1,:] # save all y data by default
-            if d.xscale != self.oldxscale:
-                datatosave=d.xydata # since the x scale changed (or is the first event), save all data for this event
-                self.oldxscale=d.xscale
+            xns=d.xydata[:,0,:]*d.xscaling # the times, in ns (the display's unit, ns/us/ms, depends on the zoom)
+            if self.savedx is None or self.savedx.shape!=xns.shape or not np.allclose(self.savedx, xns, rtol=0, atol=1e-3): # (to 0.001 ns: converting from the display's unit rounds a little differently at each zoom)
+                datatosave=np.stack([xns,d.xydata[:,1,:]],axis=1) # the times changed (timebase, oversampling, resampling...) or it's the file's first event: save them too
+                self.savedx=xns
             h5ds = self.outf.create_dataset(str(self.nevents), data=datatosave, dtype='float32', compression="lzf") #compression="gzip", compression_opts=5)
             #about 3kB per event per board (4 channels) for 512 samples
             h5ds.attrs['time']=time_s
-            h5ds.attrs['trigger_position']=str(self.vline*d.xscaling)
-            h5ds.attrs['sample_period'] =str(2.*d.xscale/d.num_samples)
+            h5ds.attrs['trigger_position']=str(self.vline*d.xscaling) # ns
+            h5ds.attrs['sample_period'] =str(self.sampleperiod(0)) # ns (channel 0's: see sample_periods for each channel)
+            h5ds.attrs['sample_periods'] =np.array([self.sampleperiod(c) for c in range(len(d.xydata))]) # ns between saved samples, for each channel
             h5ds.attrs['num_samples'] =str(d.num_samples)
             if d.dologicanalyzer: h5ds = self.outf.create_dataset(str(self.nevents)+"_logic", data=d.xydatalogicraw, dtype='uint8', compression="lzf")
             # see h5py_analyze_example.py for how to read in python
@@ -794,7 +804,7 @@ class MainWindow(TemplateBaseClass):
                     self.outf.write(time_s+",") # next column is the time in seconds of the current event
                     self.outf.write(str(c)+",") # next column is the channel number
                     self.outf.write(str(self.vline*d.xscaling)+",") # next column is the trigger time
-                    self.outf.write(str(2.*d.xscale/d.num_samples)+",") # next column is the time between samples, in ns
+                    self.outf.write(str(self.sampleperiod(c))+",") # next column is the time between samples, in ns
                     self.outf.write(str(d.num_samples)+",") # next column is the number of samples
                     d.xydata[c][1].tofile(self.outf,",",format="%.3f") # save y data (1) from fast adc channel c
                     self.outf.write("\n") # newline
@@ -844,7 +854,6 @@ class MainWindow(TemplateBaseClass):
             if self.nevents%self.numrecordeventsperfile==0:
                 if self.savetofile: # if writing, close and open new file
                     self.record()
-                    if self.doh5: self.oldxscale=0 #to force writing the time header info in h5
                     self.record()
             if d.getone and not d.timedout: self.dostartstop()
 
