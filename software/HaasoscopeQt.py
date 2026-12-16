@@ -6,6 +6,7 @@ pyqtgraph widget with UI template created with Qt Designer
 import numpy as np
 import sys, time, traceback
 from serial import SerialException
+import PyQt5.QtCore # (first: pyqtgraph then uses PyQt5, which this needs, even if PyQt6 is installed too)
 import pyqtgraph as pg
 from pyqtgraph.Qt import QtCore, QtWidgets, QtGui, loadUiType
 import h5py
@@ -144,36 +145,36 @@ class MainWindow(TemplateBaseClass):
         if d.trigsactive[d.selectedchannel]:   self.ui.trigchanonCheck.setCheckState(QtCore.Qt.Checked)
         else:   self.ui.trigchanonCheck.setCheckState(QtCore.Qt.Unchecked)
         
-        if d.dooversample[d.selectedchannel]>0:   self.ui.oversampCheck.setCheckState(QtCore.Qt.Checked)
-        else:   self.ui.oversampCheck.setCheckState(QtCore.Qt.Unchecked)
+        self.showoversampchecks()
         if d.selectedchannel%HaasoscopeLibQt.num_chan_per_board>1:   self.ui.oversampCheck.setEnabled(False)
         else:  self.ui.oversampCheck.setEnabled(True)
         
-        if d.dooversample[d.selectedchannel]>=9:   self.ui.overoversampCheck.setCheckState(QtCore.Qt.Checked)
-        else:   self.ui.overoversampCheck.setCheckState(QtCore.Qt.Unchecked)
         if d.selectedchannel%HaasoscopeLibQt.num_chan_per_board>0:  self.ui.overoversampCheck.setEnabled(False)
         else:   self.ui.overoversampCheck.setEnabled(True)
     
     def oversamp(self):
-        if d.oversamp(d.selectedchannel)>=0:
+        ch = d.selectedchannel
+        if d.oversamp(ch)>=0:
             self.prepareforsamplechange()
             self.timechanged()
-            if d.dooversample[d.selectedchannel] > 0:
-                #turn off chan+2
-                self.lines[d.selectedchannel+2].setVisible(False)
-                if d.trigsactive[d.selectedchannel+2]: d.toggletriggerchan(d.selectedchannel+2)
-            else:
-                # turn on chan+2
-                self.lines[d.selectedchannel + 2].setVisible(True)
-                if not d.trigsactive[d.selectedchannel + 2]: d.toggletriggerchan(d.selectedchannel + 2)
-    
+            self.showmergedchan(ch+2, d.dooversample[ch]==0) # oversampling merges chan+2 into this channel
+        self.showoversampchecks() # the library may have refused: show what it did
+
     def overoversamp(self):
+        ch = d.selectedchannel
         if d.overoversamp()>=0:
             self.prepareforsamplechange()
             self.timechanged()
-            #turn off chan+1
-            self.lines[d.selectedchannel+1].setVisible(False)
-            if d.trigsactive[d.selectedchannel+1]: d.toggletriggerchan(d.selectedchannel+2)
+            self.showmergedchan(ch+1, d.dooversample[ch]!=9) # over-oversampling also merges chan+1 into this channel
+        self.showoversampchecks()
+
+    def showmergedchan(self, chan, show): # show and trigger on a channel again, or hide it and stop triggering on it
+        self.lines[chan].setVisible(bool(show))
+        if bool(d.trigsactive[chan]) != show: d.toggletriggerchan(chan)
+
+    def showoversampchecks(self):
+        self.ui.oversampCheck.setChecked(bool(d.dooversample[d.selectedchannel]>0))
+        self.ui.overoversampCheck.setChecked(bool(d.dooversample[d.selectedchannel]>=9))
     
     def chanon(self):
         if self.ui.chanonCheck.checkState() == QtCore.Qt.Checked:

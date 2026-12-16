@@ -139,6 +139,7 @@ class Haasoscope():
         self.db = False #debugging #True #False
     
         self.dolockin=False # read lockin info
+        self.numtoshift=0 # samples to shift channel 3 by for the lockin's 90 degree sum (set by telldownsample)
         self.dolockinplot=True # plot the lockin info
         self.lockinanalyzedataboard=0 # the board to analyze lockin info from
         self.debuglockin=False #debugging of lockin calculations #True #False
@@ -680,6 +681,9 @@ class Haasoscope():
         if chanonboard==1 and self.dooversample[chan] and self.dooversample[chan-1]==9:
             print("first disable over-oversampling on channel",chan-1)
             return -2
+        if chanonboard==0 and self.dooversample[chan]==9:
+            print("first disable over-oversampling on channel",chan)
+            return -2
         self.dooversample[chan] = not self.dooversample[chan]
         print("oversampling is now",self.dooversample[chan],"for channel",chan)
         if self.dooversample[chan] and self.downsample>0: self.telldownsample(0) # must be in max sampling mode for oversampling to make sense
@@ -709,6 +713,7 @@ class Haasoscope():
                 self.tellswitchgain(chan) # set all gains back to low gain
             if self.trigsactive[chan]==0:
                 self.toggletriggerchan(chan) # set all trigger channels back to active
+            if self.dooversample[chan]==9: self.dooversample[chan]=1 # no more over-oversampling
             if self.dooversample[chan]: 
                 self.oversamp(chan) # set all channels back to no oversampling
     
@@ -1300,8 +1305,8 @@ class Haasoscope():
         r1m=np.sum(res1)
         r2m=np.sum(res2)
         #print r1m,r2m
-        r1m/=4096.
-        r2m/=4096.
+        r1m/=self.num_samples # (all sums here and from the FPGA are per sample summed)
+        r2m/=self.num_samples
         ampl = np.sqrt(r1m*r1m+r2m*r2m)
         phase = 180.*np.arctan2(r2m,r1m)/np.pi
         if self.debuglockin:
@@ -1311,8 +1316,8 @@ class Haasoscope():
         upperwindowedge = self.num_samples-self.numtoshift
         if self.debuglockin:
             self.ydata[0]= y3shifted+127 # to see on screen, alter self.ydata here
-            self.ydata[0][0:lowerwindowedge] = np.zeros((lowerwindowedge,), dtype=np.int)+127
-            self.ydata[0][upperwindowedge:self.num_samples] = np.zeros((self.num_samples-upperwindowedge,), dtype=np.int)+127
+            self.ydata[0][0:lowerwindowedge] = np.zeros((lowerwindowedge,), dtype=int)+127
+            self.ydata[0][upperwindowedge:self.num_samples] = np.zeros((self.num_samples-upperwindowedge,), dtype=int)+127
         y2window = y2[lowerwindowedge:upperwindowedge]
         y3window = y3[lowerwindowedge:upperwindowedge]
         y3shiftedwindow = y3shifted[lowerwindowedge:upperwindowedge]
@@ -1321,8 +1326,8 @@ class Haasoscope():
         r1mwindow=np.sum(res1window)
         r2mwindow=np.sum(res2window)
         if self.debuglockin: print("window:",r1mwindow,r2mwindow)
-        r1mwindow/=4096.
-        r2mwindow/=4096.
+        r1mwindow/=len(y2window)
+        r2mwindow/=len(y2window)
         amplwindow = np.sqrt(r1mwindow*r1mwindow+r2mwindow*r2mwindow)
         phasewindow = 180.*np.arctan2(r2mwindow,r1mwindow)/np.pi
         if self.debuglockin:
@@ -1339,8 +1344,8 @@ class Haasoscope():
         r1mwindowfloat=np.sum(res1windowfloat)
         r2mwindowfloat=np.sum(res2windowfloat)
         #print "windowfloat:",r1mwindowfloat,r2mwindowfloat
-        r1mwindowfloat/=4096.
-        r2mwindowfloat/=4096.
+        r1mwindowfloat/=len(y2windowfloat)
+        r2mwindowfloat/=len(y2windowfloat)
         amplwindowfloat = np.sqrt(r1mwindowfloat*r1mwindowfloat+r2mwindowfloat*r2mwindowfloat)
         phasewindowfloat = 180.*np.arctan2(r2mwindowfloat,r1mwindowfloat)/np.pi
         if self.debuglockin:
@@ -1364,8 +1369,9 @@ class Haasoscope():
                     print(byte_array[4:8], r2_fpga)
                     print(byte_array[8:12], mean_c2)
                     print(byte_array[12:16], mean_c3)
-                r1_fpga/=4096.
-                r2_fpga/=4096.
+                nsummed = 2**max_ram_width - 2*self.numtoshift - 1 # the FPGA sums over its whole sample RAM, less the shift at each end (firmware 27+)
+                r1_fpga/=nsummed
+                r2_fpga/=nsummed
                 ampl_fpga = np.sqrt(r1_fpga*r1_fpga+r2_fpga*r2_fpga)
                 phase_fpga = 180.*np.arctan2(r2_fpga,r1_fpga)/np.pi
                 if self.lockinanalyzedataboard==board:
@@ -1725,51 +1731,41 @@ class Haasoscope():
                 if not self.db and self.rollingtrigger: self.nbadevents += 1 # short logic read; counted in the status line instead of printed
                 if not self.dousb: self.drain_serial() # re-sync the serial link before the next event
 
+    # The oversampling merges work on the samples as the ADC bytes, 0-255 (ydata holds them as int8, which jumps from
+    # 127 to -128 in the middle of the range). Matching the mean and rms of the two ADCs can push a sample past 0 or
+    # 255: it is clipped there, rather than wrapping round to the other end of the range.
+    @staticmethod
+    def adcbytes(samples): return np.asarray(samples).view(np.uint8).astype(float)
+    @staticmethod
+    def adcsamples(values): return np.clip(np.rint(values),0,255).astype(np.uint8).view(np.int8)
+    @staticmethod
+    def matchmeanandrms(t1,t2): # shift and scale both to the mean and rms of the two together
+        mean_c1 = np.mean(t1)
+        rms_c1 = np.sqrt(np.mean((t1-mean_c1)**2))
+        mean_c2 = np.mean(t2)
+        rms_c2 = np.sqrt(np.mean((t2-mean_c2)**2))
+        meanmean=(mean_c1+mean_c2)/2.
+        if rms_c1>0. and rms_c2>0.:
+            meanrms=(rms_c1+rms_c2)/2.
+            return meanrms*(t1-mean_c1)/rms_c1 + meanmean, meanrms*(t2-mean_c2)/rms_c2 + meanmean
+        return (t1-mean_c1) + meanmean, (t2-mean_c2) + meanmean # (a flat channel: just match the means)
+
     def oversample(self,c1,c2):
-        tempc1=127-self.ydata[c1]
-        tempc2=127-self.ydata[c2]
-        adjustmeanandrms=True
-        if adjustmeanandrms:
-            mean_c1 = np.mean(tempc1)
-            rms_c1 = np.sqrt(np.mean((tempc1-mean_c1)**2))
-            mean_c2 = np.mean(tempc2)
-            rms_c2 = np.sqrt(np.mean((tempc2-mean_c2)**2))
-            meanmean=(mean_c1+mean_c2)/2.
-            if rms_c1>0. and rms_c2>0.:
-                meanrms=(rms_c1+rms_c2)/2.
-                tempc1=meanrms*(tempc1-mean_c1)/rms_c1 + meanmean
-                tempc2=meanrms*(tempc2-mean_c2)/rms_c2 + meanmean
-            else:
-                tempc1 = (tempc1 - mean_c1) + meanmean
-                tempc2 = (tempc2 - mean_c2) + meanmean
-            #print(mean_c1, mean_c2, rms_c1, rms_c2)
-        tempc1 = -(tempc1 - 127)  #flip back over
-        tempc2 = -(tempc2 - 127)  #flip back over
+        tempc1,tempc2 = self.matchmeanandrms(self.adcbytes(self.ydata[c1]), self.adcbytes(self.ydata[c2]))
         ns=self.num_samples
         mergedsamps=np.empty(ns*2,dtype=np.int8)
-        mergedsamps[0:ns*2:2]=tempc2 # a little tricky which is 0 and which is 1 (i.e. which is sampled first!)
-        mergedsamps[1:ns*2:2]=tempc1
+        mergedsamps[0:ns*2:2]=self.adcsamples(tempc2) # a little tricky which is 0 and which is 1 (i.e. which is sampled first!)
+        mergedsamps[1:ns*2:2]=self.adcsamples(tempc1)
         self.ydata[c1]=mergedsamps[0:ns]
         self.ydata[c2]=mergedsamps[ns:ns*2]
     
-    def overoversample(self,c1,c2): # TODO: probably needs similar flipping of data as in oversample()
-        tempc1=np.concatenate([self.ydata[c1],self.ydata[c1+2]])
-        tempc2=np.concatenate([self.ydata[c2],self.ydata[c2+2]])
-        adjustmeanandrms=True
-        if adjustmeanandrms:
-            mean_c1 = np.mean(tempc1)
-            rms_c1 = np.sqrt(np.mean((tempc1-mean_c1)**2))
-            mean_c2 = np.mean(tempc2)
-            rms_c2 = np.sqrt(np.mean((tempc2-mean_c2)**2))
-            meanmean=(mean_c1+mean_c2)/2.
-            meanrms=(rms_c1+rms_c2)/2.
-            tempc1=meanrms*(tempc1-mean_c1)/rms_c1 + meanmean
-            tempc2=meanrms*(tempc2-mean_c2)/rms_c2 + meanmean
-            #print(mean_c1, mean_c2, rms_c1, rms_c2)
+    def overoversample(self,c1,c2):
+        tempc1,tempc2 = self.matchmeanandrms(self.adcbytes(np.concatenate([self.ydata[c1],self.ydata[c1+2]])),
+                                             self.adcbytes(np.concatenate([self.ydata[c2],self.ydata[c2+2]])))
         ns=int(2*self.num_samples)
         mergedsamps=np.empty(ns*2,dtype=np.int8)
-        mergedsamps[0:ns*2:2]=tempc2 # a little tricky which is 0 and which is 1 (i.e. which is sampled first!)
-        mergedsamps[1:ns*2:2]=tempc1
+        mergedsamps[0:ns*2:2]=self.adcsamples(tempc2) # a little tricky which is 0 and which is 1 (i.e. which is sampled first!)
+        mergedsamps[1:ns*2:2]=self.adcsamples(tempc1)
         self.ydata[c1]=mergedsamps[0:int(ns/2)]
         self.ydata[c2]=mergedsamps[int(ns/2):ns]
         self.ydata[c1+2]=mergedsamps[ns:int(3*ns/2)]
