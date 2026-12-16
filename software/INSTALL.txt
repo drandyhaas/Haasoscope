@@ -1,2 +1,25 @@
-pip install pyserial numpy scipy pyqtgraph pyqt5 h5py pyftdi ftd2xx
-python HaasoscopeQt.py
+Haasoscope software (Python 3)
+
+Install the packages in a virtual environment. (On Raspberry Pi OS Bookworm, Debian 12 and other recent Linux
+systems pip refuses to install into the system Python, PEP 668.) From this directory:
+
+  python3 -m venv venv
+  source venv/bin/activate              (Windows: venv\Scripts\activate, or run scripts\windows\init_virtual_env.bat)
+  pip install -r scripts/requirements.txt
+
+or, without a venv where that is allowed:
+
+  pip install pyserial numpy scipy "pyqtgraph>=0.13" pyqt5 h5py pyftdi ftd2xx
+
+Then, from this directory (with the venv active):
+
+  python HaasoscopeQt.py                (or e.g. python HaasoscopeQt.py -pCOM6 / -p/dev/ttyUSB0 to pick the serial port)
+
+Notes:
+- The GUI needs PyQt5 and pyqtgraph 0.13 or newer. (If PyQt6 is installed as well, it still uses PyQt5.)
+- Linux: to use the serial port without sudo, add yourself to the dialout group, then log out and back in:
+    sudo usermod -aG dialout $USER
+- h5py_analyze_example.py also needs matplotlib: pip install matplotlib
+- The board's USB serial chip is a CH340: its Windows driver is "ch340 driver CH341SER.EXE" (Linux has one built in;
+  CH341SER_LINUX is the vendor's).
+- board_info.py -p PORT checks a board without the GUI: firmware version, unique ID, I/O expander inputs, one event.
