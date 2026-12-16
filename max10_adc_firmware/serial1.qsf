@@ -135,10 +135,23 @@ set_location_assignment PIN_130 -to usb_rd
 set_location_assignment PIN_135 -to usb_oe
 set_location_assignment PIN_124 -to usb_rxf
 set_location_assignment PIN_140 -to usb_pwrsv
-set_location_assignment PIN_89 -to debug1 -disable
-set_location_assignment PIN_90 -to debug2 -disable
-set_location_assignment PIN_91 -to debug3 -disable
-set_location_assignment PIN_100 -to debug4 -disable
+# Outputs that go nowhere: these pins aren't wired on the max10adc v8, v9.0 or v9.0_rack boards. Locked so that a
+# recompile can't move them onto a wired pin. (All of the user pins are taken.)
+set_location_assignment PIN_48 -to debug1
+set_location_assignment PIN_61 -to debug2
+set_location_assignment PIN_17 -to debug3
+set_location_assignment PIN_30 -to debug4
+set_location_assignment PIN_97 -to trigout1_7
+set_location_assignment PIN_112 -to trigout2_8
+set_location_assignment PIN_80 -to trigout3_10
+# Inputs connected to nothing in the design (the logic analyzer records digital_in1-5 only), locked too. digital_in7 and
+# 8 are on unwired pins, weakly pulled up as unused pins are. digital_in6 is on the ADCs' SYNC net (unused: the ADCs
+# don't divide their clock): a plain input, as it has always been.
+set_location_assignment PIN_120 -to digital_in6
+set_location_assignment PIN_123 -to digital_in7
+set_location_assignment PIN_15 -to digital_in8
+set_instance_assignment -name WEAK_PULL_UP_RESISTOR ON -to digital_in7
+set_instance_assignment -name WEAK_PULL_UP_RESISTOR ON -to digital_in8
 set_location_assignment PIN_89 -to digital_in2
 set_location_assignment PIN_90 -to digital_in3
 set_location_assignment PIN_91 -to digital_in4

@@ -134,6 +134,7 @@ clock_in, clk_adc);
   reg [ram_width+2:0] SendCount=0;
   reg [2:0] blockstosend=4; // will be 4 for normal, but 5 (or more) for sending logic analyzer stuff etc.
   reg [15:0] nsamp = 6;
+  reg [15:0] cmdarg;//the 16 bit argument of 121 and 122, kept whole until it's clamped
   input [11:0] adcramdata;
   reg writebyte;//whether we're sending the first or second byte (since it's 12 bits from the Max10 ADC)
   reg[7:0] bytesread, byteswanted;
@@ -253,6 +254,7 @@ clock_in, clk_adc);
 	 downsample<=1;
 	 serial_passthrough<=0;
 	 usb_siwu_slow<=1;
+	 usb_wr_slow<=1;//not writing: low from power-up until the first READ state could write a junk byte into the USB2 hat
 	 gainsw<=4'b0000;//1 is for 1k resistor (gain 2), 0 is for 100 Ohm resistor (gain .2)
 	 oversamp<=4'b0011;//1 is for _no_ oversampling (and only matters for bits 0 and 1)
 	 led1<=1; //on
@@ -665,9 +667,10 @@ clock_in, clk_adc);
 				newcomdata=1; //pass it on
 				if (bytesread<byteswanted) state=READMORE;
 				else begin
-					triggerpoint=256*extradata[0]+extradata[1];
-					if (triggerpoint>(2**ram_width)-16) triggerpoint=(2**ram_width)-16;
-					else if (triggerpoint<4) triggerpoint=4;
+					cmdarg={extradata[0],extradata[1]};//(triggerpoint has only ram_width bits: 8192 would become 0, 9000 808...)
+					if (cmdarg>(2**ram_width)-16) triggerpoint=(2**ram_width)-16;
+					else if (cmdarg<4) triggerpoint=4;
+					else triggerpoint=cmdarg[ram_width-1:0];
 					state=READ;
 				end
 			end
@@ -677,7 +680,9 @@ clock_in, clk_adc);
 				newcomdata=1; //pass it on
 				if (bytesread<byteswanted) state=READMORE;
 				else begin
-					nsmp=256*extradata[0]+extradata[1];
+					cmdarg={extradata[0],extradata[1]};
+					if (cmdarg>=2**ram_width) nsmp=0;//all of the RAM, as 0 asks (and as 8192 used to give by wrapping to 0)
+					else nsmp=cmdarg[ram_width-1:0];
 					if (triggerpoint>(nsmp-5)) triggerpoint=nsmp/2;
 					state=READ;
 				end
@@ -966,7 +971,7 @@ clock_in, clk_adc);
 				end
 				else begin
 					ioCountToSend = 1;
-					data[0]=28; // this is the firmware version (28: 147 also resets the gain relays, SPI writes queued, slow ADC readout fixed, ext trigger delays up to 31, 4-channel coincidence)
+					data[0]=29; // this is the firmware version (28: 147 also resets the gain relays, SPI writes queued, slow ADC readout fixed, ext trigger delays up to 31, 4-channel coincidence; 29: 121/122 clamp their whole argument, USB2 hat write line idle from power-up, spare pins locked)
 					state=WRITE1;
 				end
 				

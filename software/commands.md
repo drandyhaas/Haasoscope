@@ -16,9 +16,9 @@ Commands are received in [serialprocessor.v](../max10_adc_firmware/serialprocess
 
 `120` (+ 2 more bytes) is how many slow ADC samples to send. It is `256*a+b` samples, where `a` is the first byte and `b` is the second byte. For instance, `120 1 10` would send `256*1+10=266` samples. It can be 1 to 2047 (firmware 28+ keeps it in that range; with older firmware, 0 or more than 2047 hangs the board until it is power-cycled).
 
-`121` (+ 2 more bytes) is the trigger point in time (how many samples to record before the trigger). It is `256*a+b` samples, where `a` is the first byte and `b` is the second byte. Add pow(2,12) to the number (i.e. 16 to a) in order to use the current timebase in the calculation (recommended!).
+`121` (+ 2 more bytes) is the trigger point in time (how many samples to record before the trigger). It is `256*a+b` samples, where `a` is the first byte and `b` is the second byte. It is limited to 4-8176. (Firmware 28 and older first kept only the low 13 bits of the number: 9000 became 808.) The old advice to add pow(2,12) no longer applies: with the 8192-sample memory, that just moves the trigger point by 4096 samples.
 
-`122` (+ 2 more bytes) is how many fast ADC samples to send. It is `256*a+b` samples, where `a` is the first byte and `b` is the second byte. For instance, `122 1 100` would send `256*1+100=356` samples.
+`122` (+ 2 more bytes) is how many fast ADC samples to send. It is `256*a+b` samples, where `a` is the first byte and `b` is the second byte. For instance, `122 1 100` would send `256*1+100=356` samples. 0, or more than 8192, sends all 8192. (Firmware 28 and older kept only the low 13 bits: 8200 sent 8.) If the trigger point is then beyond the samples sent (more than the number minus 5), it is moved to the middle of them.
 
 `123` (+ 1 more byte) is how many fast ADC samples to skip sending after each sample sent. The byte is `2^n`, e.g. if the byte is `3`, then `2^3=8` samples are skipped.
 
