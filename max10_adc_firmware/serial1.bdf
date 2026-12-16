@@ -3608,6 +3608,20 @@ refer to the applicable agreement for further details.
 		(line (pt 0 448)(pt 16 448)(line_width 3))
 	)
 	(port
+		(pt 0 464)
+		(input)
+		(text "clock_in" (rect 0 0 40 12)(font "Arial" ))
+		(text "clock_in" (rect 21 459 61 471)(font "Arial" ))
+		(line (pt 0 464)(pt 16 464)(line_width 1))
+	)
+	(port
+		(pt 0 480)
+		(input)
+		(text "clk_adc" (rect 0 0 35 12)(font "Arial" ))
+		(text "clk_adc" (rect 21 475 56 487)(font "Arial" ))
+		(line (pt 0 480)(pt 16 480)(line_width 1))
+	)
+	(port
 		(pt 360 32)
 		(output)
 		(text "txStart" (rect 0 0 33 12)(font "Arial" ))
@@ -4989,6 +5003,16 @@ refer to the applicable agreement for further details.
 	(text "inclk[1]" (rect -270 1152 -235 1164)(font "Arial" ))
 	(pt -280 1168)
 	(pt -224 1168)
+)
+(connector
+	(text "inclk[1]" (rect 341 792 376 804)(font "Arial" ))
+	(pt 392 808)
+	(pt 336 808)
+)
+(connector
+	(text "clk_mainadc" (rect 341 824 402 836)(font "Arial" ))
+	(pt 392 824)
+	(pt 336 824)
 )
 (connector
 	(text "clk_50_pllin" (rect -286 1240 -230 1252)(font "Arial" ))

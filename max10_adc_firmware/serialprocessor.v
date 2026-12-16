@@ -10,8 +10,11 @@ rdadtwo,trigthreshtwo, debug1,debug2,chip_id, highres,  use_ext_trig,  digital_b
 phasecounterselect,phaseupdown,phasestep,scanclk,
 ext_trig_delay, noselftrig, usb_oe, usb_rd, usb_rxf, usb_pwrsv, clk_rd,
 nselftrigcoincidentreq, selftrigtempholdtime, allowsamechancoin,
-trigratecounter,trigratecountreset);
+trigratecounter,trigratecountreset,
+clock_in, clk_adc);
    input clk;
+   input clock_in; // the clock from the neighbouring board, this board's PLL reference when it is a clock slave
+   input clk_adc; // 125 MHz, to watch clock_in with
 	input[7:0] rxData;
    input rxReady;
    input txBusy;
@@ -97,6 +100,13 @@ trigratecounter,trigratecountreset);
 	reg [3:0] i2c_datacounttosend,i2c_datacount;
 	reg i2cgo=0;
 	reg i2cdoread=0;
+	// A host I2C request (gain/oversampling relays, offset DACs, reads) waiting for the I2C engine to be free; see the
+	// start of the main always block. (The host paces its 136s 20 ms apart, so one waiting request is enough.)
+	reg i2cpend=0;
+	reg [6:0] i2cpaddr;
+	reg [7:0] i2cpdata[3];
+	reg [3:0] i2cpcount;
+	reg i2cpread;
 
   localparam READ=0, SOLVING=1, WAITING=2, WRITE_EXT1=3, WRITE_EXT2=4, WAIT_ADC1=5, WAIT_ADC2=6, WRITE_BYTE1=7, WRITE_BYTE2=8, READMORE=9, 
 	WRITE1=10, WRITE2=11,SPIWAIT=12,I2CWAIT=13,I2CSEND1=14,I2CSEND2=15,
@@ -148,6 +158,33 @@ trigratecounter,trigratecountreset);
   // byte of an event (serial or slow USB2) is not sent before it is valid. Later bytes are always far enough apart.
   reg [3:0] ramsettle=0;
   localparam RAM_SETTLE = 8;
+
+  // Clock-in watch. An ID of 1-9 (a bare byte 1-9, or command 50) also makes the board take its clock from clock_in,
+  // the neighbouring board's clock, as a clock slave. With no clock coming in there (a lone board, given that byte
+  // because the byte of the command it belonged to was lost) the PLL would lose its reference and the board would
+  // stop until power-cycled. So it only switches when a clock is actually coming in on clock_in.
+  // A 50 MHz clock_in sampled at 125 MHz changes on about 80% of the samples (also once this board is locked to it);
+  // a missing or floating input hardly changes. clkin_ok: the last window of 2^16 samples (0.5 ms) had >= 2^14 changes.
+  reg [2:0] clkin_s=0; // clock_in synchronizer, and the sample before
+  reg [15:0] clkin_win=0, clkin_changes=0;
+  reg clkin_ok=0;
+  reg clkwatch_test=0; // (command 155) watch an internal 25 MHz signal instead of clock_in, to test the watch itself
+  reg [1:0] clkwatch_test_s=0;
+  reg testclk25=0;
+  always @(posedge clk) testclk25 <= ~testclk25;
+  always @(posedge clk_adc) begin
+    clkwatch_test_s <= {clkwatch_test_s[0], clkwatch_test};
+    clkin_s <= {clkin_s[1:0], (clkwatch_test_s[1] ? testclk25 : clock_in)};
+    clkin_win <= clkin_win + 1'b1;
+    if (clkin_win == 16'hffff) begin
+      clkin_ok <= (clkin_changes >= 16'h4000);
+      clkin_changes <= 0;
+    end
+    else if (clkin_s[2] != clkin_s[1]) clkin_changes <= clkin_changes + 1'b1;
+  end
+  reg [1:0] clkin_ok_s=0;
+  always @(posedge clk) clkin_ok_s <= {clkin_ok_s[0], clkin_ok};
+  wire clockin_alive = clkin_ok_s[1] && !clkwatch_test; // (never switch on the strength of the self-test)
   reg addonetoextradata=0;
   
   output wire clk_rd;
@@ -279,6 +316,33 @@ trigratecounter,trigratecountreset);
     if (rxReady) rxgapcounter = 0;
     else if (rxgapcounter < READMORE_IDLE_TIMEOUT) rxgapcounter = rxgapcounter + 1;
     if (ramsettle!=RAM_SETTLE) ramsettle=ramsettle+1;
+    // Hand I2C requests to the I2C engine (the always block further down), one at a time and only while it is idle:
+    // it reads i2c_addr, i2cdata etc. while it works, so they must not change then. A host request that came while
+    // it was busy (e.g. with an LED update) waits in i2cp* instead of being dropped; the LEDs and ios only update
+    // when no host request is waiting, and their change is only marked done once it was actually sent.
+    if (i2cstate!=READ) i2cgo=0; // the engine took the request
+    else if (!i2cgo) begin
+      if (i2cpend) begin
+        i2c_addr=i2cpaddr;
+        i2cdata[0]=i2cpdata[0]; i2cdata[1]=i2cpdata[1]; i2cdata[2]=i2cpdata[2];
+        i2c_datacounttosend=i2cpcount;
+        i2cdoread=i2cpread;
+        i2cpend=0;
+        i2cgo=1;
+      end
+      else if (oldled1!=led1 || oldled2!=led2 || oldled3!=led3 || oldled4!=led4 || oldio1!=io1 || oldio2!=io2 || oldio3!=io3 || oldio4!=io4) begin
+        oldled1=led1; oldled2=led2; oldled3=led3; oldled4=led4;
+        oldio1=io1; oldio2=io2; oldio3=io3; oldio4=io4;
+        i2c_datacounttosend=2;//how many bytes of info to send (not counting address)
+        i2c_addr=8'h21; // the second mcp io expander
+        i2cdata[0]=8'h12; // port a
+        i2cdata[1][0]=led1; i2cdata[1][1]=led2; i2cdata[1][2]=led3; i2cdata[1][3]=led4; // set the low 4 bits to be correct for the leds
+        i2cdata[1][4]=io1; i2cdata[1][5]=io2; i2cdata[1][6]=io3; i2cdata[1][7]=io4; // set the high 4 bits to be correct for the ios
+        i2cdata[2]=0; // not used for mcp io expanders
+        i2cdoread = 0;
+        i2cgo=1;
+      end
+    end
     case (state)
 	 
       READ: begin
@@ -290,7 +354,6 @@ trigratecounter,trigratecountreset);
 		  byteswanted<=0;
 		  newcomdata<=0;
 		  SPIsend<=0;
-		  i2cgo=0;
 		  usb_wr_slow<=1;
         ioCount = 0;
 		  send_fast_usb2=0;
@@ -301,21 +364,6 @@ trigratecounter,trigratecountreset);
 			 readdata = rxData;
           state = SOLVING;
         end
-		  if (oldled1!=led1 || oldled2!=led2 || oldled3!=led3 || oldled4!=led4 || oldio1!=io1 || oldio2!=io2 || oldio3!=io3 || oldio4!=io4) begin
-			 oldled1=led1; oldled2=led2; oldled3=led3; oldled4=led4;
-			 oldio1=io1; oldio2=io2; oldio3=io3; oldio4=io4;
-			 //now send to i2c
-			 i2c_datacounttosend=2;//how many bytes of info to send (not counting address)
-			 i2c_addr=8'h21; // the second mcp io expander
-			 i2cdata[0]=8'h12; // port a
-			 i2cdata[1][0]=led1; i2cdata[1][1]=led2; i2cdata[1][2]=led3; i2cdata[1][3]=led4; // set the low 4 bits to be correct for the leds
-			 i2cdata[1][4]=io1; i2cdata[1][5]=io2; i2cdata[1][6]=io3; i2cdata[1][7]=io4; // set the high 4 bits to be correct for the ios
-			 i2cdata[2]=0; // not used for mcp io expanders
-			 if (i2cstate==READ) begin // if it's busy, we'll do nothing, oh well
-			   i2cdoread = 0;
-				i2cgo=1;
-			 end
-		  end
       end
 		
 		READMORE: begin
@@ -343,7 +391,8 @@ trigratecounter,trigratecountreset);
 				if (readdata==0) begin
 					master_clock=2'b00; //remain my own master
 				end
-				else master_clock=2'b01; //now a slave!
+				else if (clockin_alive) master_clock=2'b01; //now a slave!
+				else if (!clkwatch_test) master_clock=2'b00; // no clock coming in on clock_in: stay my own master (see the clock-in watch)
 				comdata=(readdata+1); // give the next one an ID one larger
 				newcomdata=1; //pass it on
 				state=READ;
@@ -404,7 +453,8 @@ trigratecounter,trigratecountreset);
 					if (extradata[0]==0) begin
 						master_clock=2'b00; //remain my own master
 					end
-					else master_clock=2'b01; //now a slave!
+					else if (clockin_alive) master_clock=2'b01; //now a slave!
+					else if (!clkwatch_test) master_clock=2'b00; // no clock coming in on clock_in: stay my own master (see the clock-in watch)
 					state=READ;
 				end
 			end
@@ -608,7 +658,7 @@ trigratecounter,trigratecountreset);
 				else begin
 					if (extradata[0]>22) extradata[0]=22;
 					downsample=extradata[0];
-					clockbitstowaitlockin = extradata[0]-2; // TODO - seems to work OK
+					clockbitstowaitlockin = (extradata[0]>2) ? extradata[0]-2 : 0; // TODO - seems to work OK (below 2 it wrapped to 254+, and the lock-in waited forever)
 					state=READ;
 				end
 			end
@@ -717,17 +767,15 @@ trigratecounter,trigratecountreset);
 					if (extradata[0]/4 ==myid) begin //I have this channel
 						gainsw[extradata[0]%4]=~gainsw[extradata[0]%4];//switch the gain of the channel
 					end
-					//now send to i2c
-					i2c_datacounttosend=2;//how many bytes of info to send (not counting address)
-					i2c_addr=8'h20; // the first mcp io expander
-					i2cdata[0]=8'h12; // port a
-					i2cdata[1][3:0]=gainsw; // set the low 4 bits to be correct for the gain
-					i2cdata[1][7:4]=oversamp; // set the high 4 bits to be correct for the oversampling
-					i2cdata[2]=0; // not used for mcp io expanders
-					if (i2cstate==READ) begin
-						i2cdoread = 0;
-						i2cgo=1;
-					end
+					//now send to i2c (queued for the I2C engine: see the start of the always block)
+					i2cpcount=2;//how many bytes of info to send (not counting address)
+					i2cpaddr=8'h20; // the first mcp io expander
+					i2cpdata[0]=8'h12; // port a
+					i2cpdata[1][3:0]=gainsw; // set the low 4 bits to be correct for the gain
+					i2cpdata[1][7:4]=oversamp; // set the high 4 bits to be correct for the oversampling
+					i2cpdata[2]=0; // not used for mcp io expanders
+					i2cpread=0;
+					i2cpend=1;
 					state=READ;
 				end
 			end
@@ -750,14 +798,15 @@ trigratecounter,trigratecountreset);
 					//i2c_addr = 7'b0100000;// 0x20 // for all 3 pins of (last 3 digits) to GND of MCP23017
 					//i2c_addr = 7'b0100001;// 0x21 // for all a pin to VCC of MCP23017
 					//i2c_addr = 7'b1100000;// 0x60 // for MCP4728
-					i2c_datacounttosend=extradata[0];//how many bytes of info to send (not counting address)
-					i2c_addr=extradata[1]; // get address to write to
-					i2cdata[0]=extradata[2];
-					i2cdata[1]=extradata[3];
-					i2cdata[2]=extradata[4];
-					if ((extradata[5]==myid || extradata[5]==200) && i2cstate==READ) begin // only pay attention if the board is broadcast (id 200) or for my id!
-						i2cdoread = 0;
-						i2cgo=1;
+					if (extradata[5]==myid || extradata[5]==200) begin // only pay attention if the board is broadcast (id 200) or for my id!
+						// (queued for the I2C engine: see the start of the always block)
+						i2cpcount=extradata[0];//how many bytes of info to send (not counting address)
+						i2cpaddr=extradata[1]; // get address to write to
+						i2cpdata[0]=extradata[2];
+						i2cpdata[1]=extradata[3];
+						i2cpdata[2]=extradata[4];
+						i2cpread=0;
+						i2cpend=1;
 					end
 					state=READ;
 				end
@@ -805,17 +854,15 @@ trigratecounter,trigratecountreset);
 					if (extradata[0]/4 ==myid) begin //I have this channel
 						oversamp[extradata[0]%4]=~oversamp[extradata[0]%4];//switch the oversampling of the channel
 					end
-					//now send to i2c
-					i2c_datacounttosend=2;//how many bytes of info to send (not counting address)
-					i2c_addr=8'h20; // the first mcp io expander
-					i2cdata[0]=8'h12; // port a
-					i2cdata[1][3:0]=gainsw; // set the low 4 bits to be correct for the gain
-					i2cdata[1][7:4]=oversamp; // set the high 4 bits to be correct for the oversampling
-					i2cdata[2]=0; // not used for mcp io expanders
-					if (i2cstate==READ) begin
-						i2cdoread = 0;
-						i2cgo=1;
-					end
+					//now send to i2c (queued for the I2C engine: see the start of the always block)
+					i2cpcount=2;//how many bytes of info to send (not counting address)
+					i2cpaddr=8'h20; // the first mcp io expander
+					i2cpdata[0]=8'h12; // port a
+					i2cpdata[1][3:0]=gainsw; // set the low 4 bits to be correct for the gain
+					i2cpdata[1][7:4]=oversamp; // set the high 4 bits to be correct for the oversampling
+					i2cpdata[2]=0; // not used for mcp io expanders
+					i2cpread=0;
+					i2cpend=1;
 					state=READ;
 				end
 			end			
@@ -868,13 +915,15 @@ trigratecounter,trigratecountreset);
 				newcomdata=1; //pass it on
 				if (bytesread<byteswanted) state=READMORE;
 				else begin
-					i2c_addr=extradata[0]; // get chip to read from
-					i2c_datacounttosend=2;
-					i2cdata[0]=extradata[1]; // get address to read from
-					i2cdata[1]=0; // dummy
-					if ((extradata[2]==myid || extradata[2]==200) && i2cstate==READ) begin // only pay attention if the board is broadcast (id 200) or for my id!
-						i2cdoread = 1;
-						i2cgo=1;
+					if (extradata[2]==myid || extradata[2]==200) begin // only pay attention if the board is broadcast (id 200) or for my id!
+						// (queued for the I2C engine: see the start of the always block)
+						i2cpaddr=extradata[0]; // get chip to read from
+						i2cpcount=2;
+						i2cpdata[0]=extradata[1]; // get address to read from
+						i2cpdata[1]=0; // dummy
+						i2cpdata[2]=0;
+						i2cpread=1;
+						i2cpend=1;
 						//send message with read info (note - it won't be correct yet, since it takes time to read, so check back a little later!)
 						ioCountToSend = 1;
 						data[0] = i2c_datard;
@@ -891,7 +940,7 @@ trigratecounter,trigratecountreset);
 				end
 				else begin
 					ioCountToSend = 1;
-					data[0]=26; // this is the firmware version (26: first event byte valid, readout not cut short by a late trigger)
+					data[0]=27; // this is the firmware version (27: clock-in watch, I2C requests queued, lock-in over all 8192 samples)
 					state=WRITE1;
 				end
 				
@@ -923,6 +972,8 @@ trigratecounter,trigratecountreset);
 				send_fast_usb2=0;
 				do_fast_usb=0;
 				usbdonecounterslow=0;
+				lockinnumtoshift=0; // (a stale one sent lock-in bytes ahead of every event)
+				clkwatch_test=0;
 				nselftrigcoincidentreq=0;
 				selftrigtempholdtime=10;
 				allowsamechancoin=0;
@@ -970,7 +1021,28 @@ trigratecounter,trigratecountreset);
 					state=WRITE1;
 				end
 			end
-			
+			else if (readdata==154) begin // send the clock-in watch status
+				if (serial_passthrough) begin
+					comdata=readdata;
+					newcomdata=1; //pass it on
+					state=READ;
+				end
+				else begin
+					// bit 0: a clock is coming in on clock_in (or, in the self-test, on the internal test signal)
+					// bit 1: this board takes its clock from clock_in (clock slave); bit 2: the self-test is on
+					data[0]={5'b00000, clkwatch_test, (master_clock==2'b01), clkin_ok_s[1]};
+					ioCountToSend = 1;
+					state=WRITE1;
+				end
+			end
+			else if (155==readdata) begin
+				//tell them to toggle the clock-in watch self-test (it then watches an internal 25 MHz signal instead of clock_in)
+				clkwatch_test=~clkwatch_test;
+				comdata=readdata;
+				newcomdata=1; //pass it on
+				state=READ;
+			end
+
 			else state=READ; // if we got some other command, just ignore it
       end
 		
@@ -1036,7 +1108,7 @@ trigratecounter,trigratecountreset);
 		end
 		LOCKIN1: begin
 			rden = 1;
-			if ( (thecounter[clockbitstowaitlockin]!=thecounterbitlockin) ) begin
+			if ( (thecounter[clockbitstowaitlockin]!=thecounterbitlockin) && ramsettle==RAM_SETTLE ) begin // (and the first sample has come out of the RAM)
 			case(SendCount[ram_width+1:ram_width]) // we go through the samples 4 times
 				0: begin
 					// first time through we calculate the means
@@ -1046,18 +1118,18 @@ trigratecounter,trigratecountreset);
 				1: begin
 					if (calcmeans) begin // do this just once - divide by the number of samples to get the average
 						calcmeans=0;
-						chan2mean = chan2mean/4096;
-						chan3mean = chan3mean/4096;
+						chan2mean = chan2mean/(2**ram_width); // (the sum is over all 2**ram_width samples of the RAM)
+						chan3mean = chan3mean/(2**ram_width);
 					end
 					// next time through we calculate c2 * offset c3
 					// shift rdadtwo and then accumulate
-					if (SendCount[ram_width-1:0]>lockinnumtoshift && SendCount[ram_width-1:0]<(4096-lockinnumtoshift)) begin
+					if (SendCount[ram_width-1:0]>lockinnumtoshift && SendCount[ram_width-1:0]<((2**ram_width)-lockinnumtoshift)) begin
 						lockinresult2 = lockinresult2 + (ram_output3-chan2mean[7:0])*(ram_output4-chan3mean[7:0]);	// accumulate the vector of channel 2 * shifted channel 3
 					end
 				end
 				2: begin
 					// next time through we calculate c2*c3
-					if (SendCount[ram_width-1:0]>lockinnumtoshift && SendCount[ram_width-1:0]<(4096-lockinnumtoshift)) begin
+					if (SendCount[ram_width-1:0]>lockinnumtoshift && SendCount[ram_width-1:0]<((2**ram_width)-lockinnumtoshift)) begin
 						lockinresult1 = lockinresult1 + (ram_output3-chan2mean)*(ram_output4-chan3mean);	// accumulate the vector of channel 2 * channel 3	
 					end
 				end
@@ -1483,8 +1555,23 @@ always @(posedge usb_clk60) begin
 end
   
   //I2C, from https://eewiki.net/pages/viewpage.action?pageId=10125324
+  // Requests come from the main always block through i2cgo (with i2c_addr, i2cdata etc. set, and left alone until
+  // this is back in READ). i2c_master drops busy for one SCL period between the bytes of a transaction too, so a new
+  // transaction only starts once busy has been low for I2C_QUIET clocks, i.e. the last one has really finished.
+  // I2C_TIMEOUT: give up on a transaction (or on waiting for one to finish) that takes over 21 ms.
+  localparam I2C_QUIET = 10'd600; // > 4 SCL periods at 400 kHz
+  reg [9:0] i2cquiet=0;
+  reg [19:0] i2ctimer=0;
   always @(posedge clk) begin
-   case (i2cstate)
+   if (i2c_busy) i2cquiet=0;
+   else if (i2cquiet!=I2C_QUIET) i2cquiet=i2cquiet+1;
+   if (i2cstate==READ) i2ctimer=0;
+   else i2ctimer=i2ctimer+1;
+   if (i2ctimer==20'hfffff) begin
+		i2c_ena=0;
+		i2cstate=READ; // (gave up)
+   end
+   else case (i2cstate)
 		READ: begin
 			i2c_ena<=0;
 			if (i2cgo) begin
@@ -1492,7 +1579,7 @@ end
 			end
 		end
 		I2CWAIT: begin
-			if (~i2c_busy) begin
+			if (i2cquiet==I2C_QUIET) begin
 				//i2c_addr set elsewhere first
 				i2c_rw=0;
 				//i2c_datacounttosend set elsewhere first

@@ -242,3 +242,9 @@ set_net_delay -max 5.000 -from [get_pins -compatibility_mode {*|u_control_fsm|ch
 set_net_delay -min 0.000 -from [get_pins -compatibility_mode {*|u_control_fsm|chsel[*]|q}]
 set_net_delay -max 5.000 -from [get_pins -compatibility_mode {*|u_control_fsm|soc|q}]
 set_net_delay -min 0.000 -from [get_pins -compatibility_mode {*|u_control_fsm|soc|q}]
+
+# Clock-in watch (serialprocessor.v): clock_in, the internal test signal, and the flags between the clk_50 and
+# clk_mainadc domains all go into two-flop synchronizers.
+set_false_path -to [get_registers {processor:inst|clkin_s[0]}]
+set_false_path -to [get_registers {processor:inst|clkwatch_test_s[0]}]
+set_false_path -to [get_registers {processor:inst|clkin_ok_s[0]}]
