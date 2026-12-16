@@ -230,13 +230,15 @@ assign selftrig = selfedgetrig || (rollingtrigger&thecounter>=25000000) || (use_
 output reg[31:0] trigratecounter=0;
 input trigratecountreset;
 reg [7:0] selfedgetrigdeadtime=0; // to keep track of deadtime for the trigger rate counter
+reg [1:0] trigratecountreset_s=0; // (synchronizer: the reset comes from the processor's clock, and lasts microseconds)
+always @(posedge clk_flash) trigratecountreset_s <= {trigratecountreset_s[0], trigratecountreset};
 always @(posedge clk_flash) begin
 	if (selfedgetrig && selfedgetrigdeadtime==0) begin // only count it if the counter is not dead because a trigger fired recently
 		trigratecounter = trigratecounter+1;
 		selfedgetrigdeadtime<=selftrigtempholdtime; // trigger has fired, start counting down deadtime, from selftrigtempholdtime (same as used for coincidence trigger)
 	end
 	if (selfedgetrigdeadtime>0 && downsamplego) selfedgetrigdeadtime<=selfedgetrigdeadtime-1; // count down deadtime (paying attention to downsample) so the trigger stops being dead after selftrigtempholdtime
-	if (trigratecountreset) trigratecounter=0;
+	if (trigratecountreset_s[1]) trigratecounter=0;
 end
 // end trigger rate counter stuff
 

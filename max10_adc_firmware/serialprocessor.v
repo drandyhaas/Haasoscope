@@ -11,8 +11,9 @@ phasecounterselect,phaseupdown,phasestep,scanclk,
 ext_trig_delay, noselftrig, usb_oe, usb_rd, usb_rxf, usb_pwrsv, clk_rd,
 nselftrigcoincidentreq, selftrigtempholdtime, allowsamechancoin,
 trigratecounter,trigratecountreset,
-clock_in, clk_adc);
+clock_in, clk_adc, pll_locked);
    input clk;
+   input pll_locked; // the PLL that makes clk (and every other clock) is locked
    input clock_in; // the clock from the neighbouring board, this board's PLL reference when it is a clock slave
    input clk_adc; // 125 MHz, to watch clock_in with
 	input[7:0] rxData;
@@ -197,6 +198,19 @@ clock_in, clk_adc);
   end
   reg [1:0] clkin_ok_s=0;
   always @(posedge clk) clkin_ok_s <= {clkin_ok_s[0], clkin_ok};
+
+  // While the PLL is not locked (at power-up, or when it lost its reference, e.g. a clock slave whose clock_in went
+  // away), its clocks may run fast or glitch, and a state machine can end up anywhere. Hold the command and I2C
+  // state machines and the SPI handshake idle until it is locked again. Settings are kept. (Quartus' safe state
+  // machines, in serial1.qsf, also bring a state machine back from an illegal state.)
+  reg [2:0] pll_locked_s=0;
+  always @(posedge clk) pll_locked_s <= {pll_locked_s[1:0], pll_locked};
+  wire pll_lost = !pll_locked_s[2];
+
+  // The trigger rate counter counts at 125 MHz: copy it into this clock domain register to register (the clocks are
+  // from the same PLL), so the path into the byte mux below is all in clk's domain.
+  reg [31:0] trigratecounter_s=0;
+  always @(posedge clk) trigratecounter_s <= trigratecounter;
   wire clockin_alive = clkin_ok_s[1] && !clkwatch_test; // (never switch on the strength of the self-test)
   reg addonetoextradata=0;
   
@@ -971,7 +985,7 @@ clock_in, clk_adc);
 				end
 				else begin
 					ioCountToSend = 1;
-					data[0]=29; // this is the firmware version (28: 147 also resets the gain relays, SPI writes queued, slow ADC readout fixed, ext trigger delays up to 31, 4-channel coincidence; 29: 121/122 clamp their whole argument, USB2 hat write line idle from power-up, spare pins locked)
+					data[0]=30; // this is the firmware version (28: 147 also resets the gain relays, SPI writes queued, slow ADC readout fixed, ext trigger delays up to 31, 4-channel coincidence; 29: 121/122 clamp their whole argument, USB2 hat write line idle from power-up, spare pins locked; 30: idle state machines while the PLL is unlocked, safe state machines, cleaner clock crossings)
 					state=WRITE1;
 				end
 				
@@ -1044,10 +1058,10 @@ clock_in, clk_adc);
 					state=READ;
 				end
 				else begin
-					data[0]=trigratecounter[7+8*0:8*0];
-					data[1]=trigratecounter[7+8*1:8*1];
-					data[2]=trigratecounter[7+8*2:8*2];
-					data[3]=trigratecounter[7+8*3:8*3];
+					data[0]=trigratecounter_s[7+8*0:8*0];
+					data[1]=trigratecounter_s[7+8*1:8*1];
+					data[2]=trigratecounter_s[7+8*2:8*2];
+					data[3]=trigratecounter_s[7+8*3:8*3];
 					ioCountToSend = 4; // send 4 bytes
 					trigratecountreset=1;
 					state=WRITE1;
@@ -1396,7 +1410,7 @@ clock_in, clk_adc);
 				if (writesamp>=(nsamp-1)) begin
 					writebyte<=0;
 					thecounterbit=thecounter[clockbitstowait];
-					state<=WRITE_BYTE1;
+					state=WRITE_BYTE1;
 				end
 				else state=WAIT_ADC1;
 			end
@@ -1490,6 +1504,10 @@ clock_in, clk_adc);
 		 end
 		
     endcase
+    if (pll_lost) begin // (see pll_locked_s)
+      state=READ;
+      SPIsend=0; spiphase=0;
+    end
 	 
   end
 
@@ -1597,9 +1615,9 @@ end
    else if (i2cquiet!=I2C_QUIET) i2cquiet=i2cquiet+1;
    if (i2cstate==READ) i2ctimer=0;
    else i2ctimer=i2ctimer+1;
-   if (i2ctimer==20'hfffff) begin
+   if (i2ctimer==20'hfffff || pll_lost) begin
 		i2c_ena=0;
-		i2cstate=READ; // (gave up)
+		i2cstate=READ; // (gave up, or the PLL is not locked)
    end
    else case (i2cstate)
 		READ: begin

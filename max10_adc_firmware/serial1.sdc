@@ -63,15 +63,27 @@ create_generated_clock -name {clk_mainadc2} -source [get_pins {inst15|altpll_com
 
 derive_clock_uncertainty
 
+# For the fitter only: 0.15 ns more hold margin inside usb_clk60 than timing analysis asks for. usb_clk60 reaches its
+# registers through general routing (its pin, 134, can't drive a global clock), so their clock edges are up to ~0.6 ns
+# apart, and the fitter's estimate of the hold delay it adds is a little optimistic: one build met hold by 0.063 ns in
+# the fitter and missed it by 0.040 ns in timing analysis.
+if {$::quartus(nameofexecutable) == "quartus_fit"} {
+	set_clock_uncertainty -add -hold -enable_same_physical_edge -from [get_clocks {usb_clk60}] -to [get_clocks {usb_clk60}] 0.15
+	# (and a value for setup: one set for a pair of clocks replaces derive_clock_uncertainty's for that pair)
+	set_clock_uncertainty -setup -from [get_clocks {usb_clk60}] -to [get_clocks {usb_clk60}] 0.1
+}
+
 #**************************************************************
 # Set Input Delay
 #**************************************************************
 
-set_input_delay -clock { clk_50 } 1 [get_ports 232_in*]
-set_input_delay -clock { clk_50 } 1 [get_ports clock_in]
+# The serial inputs are asynchronous (the async_receivers synchronize them), and clock_in is a clock (the previous
+# board's 50 MHz, this board's PLL reference when it is a clock slave; only its clock-in watch samples it, through a
+# synchronizer, see the false paths at the end).
+set_false_path -from [get_ports 232_in*]
 set_input_delay -clock { clk_50 } 1 [get_ports i2c_*]
 
-set_input_delay -clock { usb_clk60 } 1 {usb_txe_busy usb_clk60 usb_rxf}
+set_input_delay -clock { usb_clk60 } 1 {usb_txe_busy usb_rxf}
 
 set_input_delay -clock { clk_mainadc } 1 [get_ports ext_trig_in]
 set_input_delay -clock { clk_mainadc } 1 [get_ports spareleft]
@@ -81,8 +93,8 @@ set_input_delay -clock { clk_mainadc } 1 [get_ports din1*]
 set_input_delay -clock { clk_mainadc } 1 [get_ports din2*]
 set_input_delay -clock { clk_mainadc2 } 1 [get_ports din3*]
 set_input_delay -clock { clk_mainadc2 } 1 [get_ports din4*]
-set_input_delay -clock { clk_mainadc } -max -4 [get_ports digital_in*]
-set_input_delay -clock { clk_mainadc } -min 4 [get_ports digital_in*]
+# The logic analyzer inputs are asynchronous: sampled as they come (the max -4 / min 4 delays were an inverted window)
+set_false_path -from [get_ports digital_in*]
 
 
 #**************************************************************
@@ -108,10 +120,9 @@ set_output_delay -clock { clk_50 } -min 1 {usb_wr usb_siwu usb_pwrsv usb_oe usb_
 set_output_delay -clock { clk_50 } -max 1 {usb_wr usb_siwu usb_pwrsv usb_oe usb_rd}
 set_output_delay -clock { usb_clk60 } -min 1 {usb_wr usb_siwu usb_pwrsv usb_oe usb_rd} -add_delay
 set_output_delay -clock { usb_clk60 } -max 1 {usb_wr usb_siwu usb_pwrsv usb_oe usb_rd} -add_delay
-set_output_delay -clock { clk_mainadc } -min 1 [get_ports clk_flash_out]
-set_output_delay -clock { clk_mainadc } -max 0 [get_ports clk_flash_out]
-set_output_delay -clock { clk_mainadc2 } -min 1 [get_ports clk_flash_out_2]
-set_output_delay -clock { clk_mainadc2 } -max 0 [get_ports clk_flash_out_2]
+# clk_flash_out(_2) are the ADCs' clocks, straight from the PLL to its dedicated clock-out pins: clocks, not data
+# (they had output delays, and setup and hold multicycles of 2, which also relaxed hold by a whole cycle)
+set_false_path -to [get_ports {clk_flash_out clk_flash_out_2}]
 
 
 #**************************************************************
@@ -143,28 +154,23 @@ set_false_path -from [get_registers {*altera_modular_adc_control_fsm:u_control_f
 set_false_path -from [get_registers {*altera_modular_adc_control_fsm:u_control_fsm|soc}] -to [get_pins -compatibility_mode {*|adc_inst|adcblock_instance|primitive_instance|soc}]
 
 #slow signals we don't care about being on time
-set_false_path -from [get_registers processor:inst|triggertot*]
+# Settings the processor (clk_50) writes on command and the 125 MHz logic in oscillo only reads: they stay put while an
+# event is taken, and a change may land a cycle of 125 MHz early or late. Not timed into clk_mainadc. (These were
+# false paths from the registers to everywhere, which also left their paths inside clk_50 untimed. usb_clk60 is
+# asynchronous to everything already, see set_clock_groups.)
+set_false_path -from [get_registers {processor:inst|triggertot* processor:inst|rollingtrigger* processor:inst|highres* processor:inst|imthelast processor:inst|myid* processor:inst|noselftrig processor:inst|trigchannels* processor:inst|triggerpoint* processor:inst|trigthresh* processor:inst|nselftrigcoincidentreq* processor:inst|selftrigtempholdtime* processor:inst|use_ext_trig processor:inst|allowsamechancoin processor:inst|downsample[*] processor:inst|nsmp[*] processor:inst|triggertype* processor:inst|ext_trig_delay*}] -to [get_clocks {clk_mainadc}]
+# oscillo's trigger address, written at the trigger, is read only after data_ready (two synchronizer stages later)
+set_false_path -from [get_registers {oscillo:inst1|wraddress_triggerpoint2*}] -to [get_registers {oscillo:inst1|wraddress_triggerpoint[*]}]
+# The OLED screen update: cosmetic, and its inputs hold for many cycles
 set_false_path -to [get_registers processor:inst|screencolumndata*]
 set_false_path -to [get_registers processor:inst|screenwren*]
-set_false_path -from [get_registers processor:inst|rollingtrigger*]
-set_false_path -from [get_registers processor:inst|highres*]
-set_false_path -from [get_registers processor:inst|send_fast_usb2_done]
-set_false_path -from [get_registers processor:inst|send_fast_usb2]
-set_false_path -from [get_registers processor:inst|blockstosend*]
-set_false_path -from [get_registers processor:inst|do_usb]
-set_false_path -from [get_registers processor:inst|do_fast_usb]
-set_false_path -from [get_registers processor:inst|imthelast]
-set_false_path -from [get_registers processor:inst|noselftrig]
-set_false_path -from [get_registers processor:inst|trigchannels*]
-set_false_path -from [get_registers processor:inst|myid*]
-set_false_path -from [get_registers processor:inst|triggerpoint*]
-set_false_path -from [get_registers processor:inst|trigthresh*]
-set_false_path -from [get_registers processor:inst|nselftrigcoincidentreq*]
 
 #ignore for now, don't understand it
 #set_false_path -from [get_registers processor:inst|clockbitstowaitlockin*]
-#ignore for now, not sure how to fix it
-set_false_path -to [get_registers processor:inst|lockinresult*]
+# The lock-in accumulates in LOCKIN1, which comes at most every 4 clocks, from RAM outputs and sums that settle 2
+# clocks after the previous one: 2 clocks for the multiply-accumulate (it was a false path, i.e. not timed at all)
+set_multicycle_path -to [get_registers processor:inst|lockinresult*] -setup -end 2
+set_multicycle_path -to [get_registers processor:inst|lockinresult*] -hold -end 1
 #probably don't care about these
 #set_false_path -to [get_registers processor:inst|sendincrementfast*]
 #set_false_path -from [get_registers lp_ram_dp*] -to [get_registers processor:inst|chan*mean*]
@@ -183,10 +189,6 @@ set_false_path -to [get_registers processor:inst|lockinresult*]
 
 set_multicycle_path -from [get_clocks {scanclk}] -to [get_clocks {clk_50}] -hold -end 2
 
-set_multicycle_path -from {clk_mainadc} -to {clk_flash_out} -setup -end 2
-set_multicycle_path -from {clk_mainadc2} -to {clk_flash_out_2} -setup -end 2
-set_multicycle_path -from {clk_mainadc} -to {clk_flash_out} -hold -end 2
-set_multicycle_path -from {clk_mainadc2} -to {clk_flash_out_2} -hold -end 2
 
 #**************************************************************
 # Set Maximum Delay
@@ -248,4 +250,6 @@ set_net_delay -min 0.000 -from [get_pins -compatibility_mode {*|u_control_fsm|so
 set_false_path -to [get_registers {processor:inst|clkin_s[0]}]
 set_false_path -to [get_registers {processor:inst|clkwatch_test_s[0]}]
 set_false_path -to [get_registers {processor:inst|clkin_ok_s[0]}]
-set_false_path -from [get_registers processor:inst|ext_trig_delay*]
+# synchronizers: the trigger rate counter's reset (into clk_mainadc), and the PLL's locked (asynchronous)
+set_false_path -to [get_registers {oscillo:inst1|trigratecountreset_s[0]}]
+set_false_path -to [get_registers {processor:inst|pll_locked_s[0]}]
