@@ -60,9 +60,9 @@ clock_in, clk_adc, pll_locked);
 	output reg writeadc;
 	output reg [11:0] adctestout;
 	output reg [7:0] downsample;
-	output reg [7:0] screendata;
-	output reg screenwren=0;
-	output reg [9:0] screenaddr = 10'd0;
+	output wire [7:0] screendata; // (from screenwriter)
+	output reg screenwren=0; // the screen memory's write enable, and the OLED shows it (not its start screen) once set
+	output wire [9:0] screenaddr;
 	output reg screenreset=0;
 	output reg [7:0] trigthresh = 8'h80, trigthreshtwo=8'hff; // the normal and high trigger thresholds
 	output reg [3:0] trigchannels = 4'b1111;
@@ -263,7 +263,7 @@ clock_in, clk_adc, pll_locked);
   reg [7:0] usb_dataio_fast;
 
   input usb_txe_busy;
-  reg usb_txe_not_busy;
+  reg usb_txe_not_busy, usb_txe_not_busy_s; // (TXE# synchronized to clk, through two flops: it's asynchronous in slow mode)
   output reg usb_oe=1;
   output reg usb_rd=1;
   input usb_rxf;
@@ -273,8 +273,10 @@ clock_in, clk_adc, pll_locked);
   reg usb_wr_fast, usb_siwu_fast;
   reg checkfastusbwriting=0;
   
-  //TODO: use memory bits for this, not register space??
-  reg [5:0] screencolumndata [128]; //all the screen data, 128 columns of (8 rows of 8 dots)
+  reg scrreq=0; // toggled to have screenwriter draw column scrcol of the OLED's waveform with height scrh
+  reg [6:0] scrcol=0;
+  reg [5:0] scrh=0;
+  reg [ram_width-1:0] screenoffset; // a sample's column on the screen, from 64 samples before the trigger (0-127 is on screen)
   
   //For writing out data in WRITE1,2
   reg[7:0] ioCount, ioCountToSend;
@@ -396,7 +398,8 @@ clock_in, clk_adc, pll_locked);
 //	assign offset[3] = (PWMoffset3 > pwmcounter);  // comparators
   
   always @(posedge clk) begin
-    usb_txe_not_busy <= ~usb_txe_busy;
+    usb_txe_not_busy_s <= ~usb_txe_busy; usb_txe_not_busy <= usb_txe_not_busy_s;
+    usback_s <= {usback_s[0], usback}; // (the fast USB2 writer's acknowledge, synchronized to clk)
     // Idle-gap detector (equivalent to the UART's RxD_endofpacket, derived here from
     // rxReady so no extra port/schematic wiring is needed): reset on every byte, and
     // saturate at the timeout so the integer can't run away.
@@ -484,7 +487,6 @@ clock_in, clk_adc, pll_locked);
 		  newcomdata<=0;
 		  usb_wr_slow<=1;
         ioCount = 0;
-		  send_fast_usb2=0;
 		  addonetoextradata=0;
 		  serialdelaycounter=0;
 		  trigratecountreset=0;
@@ -1069,7 +1071,7 @@ clock_in, clk_adc, pll_locked);
 				end
 				else begin
 					ioCountToSend = 1;
-					data[0]=32; // this is the firmware version (28: 147 also resets the gain relays, SPI writes queued, slow ADC readout fixed, ext trigger delays up to 31, 4-channel coincidence; 29: 121/122 clamp their whole argument, USB2 hat write line idle from power-up, spare pins locked; 30: idle state machines while the PLL is unlocked, safe state machines, cleaner clock crossings; 31: ADC data captured in the I/O registers, narrower counters, 9x9 lock-in multiplies, 156 clock check; 32: a command ends the wait for a trigger, lock-in over the event's samples in 3 ms with a checksum, 157 settings readback, arguments checked, the ADCs off at startup)
+					data[0]=33; // this is the firmware version (28: 147 also resets the gain relays, SPI writes queued, slow ADC readout fixed, ext trigger delays up to 31, 4-channel coincidence; 29: 121/122 clamp their whole argument, USB2 hat write line idle from power-up, spare pins locked; 30: idle state machines while the PLL is unlocked, safe state machines, cleaner clock crossings; 31: ADC data captured in the I/O registers, narrower counters, 9x9 lock-in multiplies, 156 clock check; 32: a command ends the wait for a trigger, lock-in over the event's samples in 3 ms with a checksum, 157 settings readback, arguments checked, the ADCs off at startup; 33: trigger board support removed (trigout[0] pulses on each trigger in noselftrig mode too), OLED columns updated with the trigger anywhere in memory and drawn as they're read out (1,282 fewer LEs), pong start screen, fast USB2 events handed over with a request/acknowledge toggle, fast USB2 registers next to their pins)
 					state=WRITE1;
 				end
 				
@@ -1099,9 +1101,7 @@ clock_in, clk_adc, pll_locked);
 				gainsw=4'b0000;
 				oversamp=4'b0011;
 				gainportdirty=1; // and set the relays to match
-				send_fast_usb2=0;
 				do_fast_usb=0;
-				usbdonecounterslow=0;
 				lockinnumtoshift=0; // (a stale one sent lock-in bytes ahead of every event)
 				triggertot=0;
 				serialdelayarg=0; serialdelaytimerwait=0;
@@ -1459,8 +1459,13 @@ clock_in, clk_adc, pll_locked);
 						serialdelaytimer=serialdelaytimer+1;
 					end
 					else begin
-						if ( (rdaddress_slow-wraddress_triggerpoint-64)>=0 && (rdaddress_slow-wraddress_triggerpoint+64)<128 && (!SendCount[ram_width+2]) ) begin //update display // ignore logic analyzer info
-							if (SendCount[ram_width+1:ram_width]==chanforscreen) screencolumndata[rdaddress_slow - wraddress_triggerpoint - 64]=(63-txData[7:2]);//store most significant 6 bits
+						// (at the address width, so it wraps with the sample memory: before v33 it was done in 32 bits, and the
+						// columns past the end of the memory weren't updated when the trigger was near it)
+						screenoffset = rdaddress_slow - wraddress_triggerpoint + 7'd64;
+						if ( screenoffset<128 && (!SendCount[ram_width+2]) ) begin //update display // ignore logic analyzer info
+							if (SendCount[ram_width+1:ram_width]==chanforscreen) begin // draw it (from the most significant 6 bits)
+								scrcol=screenoffset[6:0]; scrh=(63-txData[7:2]); scrreq=~scrreq; // (bytes go out at least 7 us apart: screenwriter needs 9 clocks)
+							end
 							screenwren = 1;
 						end
 						serialdelaytimer=0;
@@ -1675,27 +1680,22 @@ clock_in, clk_adc, pll_locked);
 		end
 
 		 //writing out over fast usb2
+		 // A request to the writer (in usb_clk60) is a toggle of usbreq; the writer toggles usback when it has sent the
+		 // event, so the request is done when usback (synchronized) equals usbreq again. Neither side has to catch the
+		 // other's pulse, and nothing crosses unsynchronized (before v33 they were pulses of about 3 clocks, used
+		 // straight in the other clock's state machine).
 		 WRITE_USBFAST_EXT1: begin
-			send_fast_usb2=1;
 			rden=1;
 			usbwaitcounter = 0;
-			if (usbdonecounterslow>1) state=WRITE_USBFAST_EXT2;
-			else usbdonecounterslow<=usbdonecounterslow+1;
+			// (if the last request is still outstanding, i.e. it timed out with the writer stalled, this event goes out
+			// with it: the writer reads the RAMs as it sends)
+			if (usback_s[1]==usbreq) usbreq=~usbreq;
+			state=WRITE_USBFAST_EXT2;
 		 end
 		 WRITE_USBFAST_EXT2: begin
-			send_fast_usb2=0;
-			usbdonecounterslow<=0;
-			if (send_fast_usb2_done) begin
+			if (usback_s[1]==usbreq) begin
 				rden=0;
-				if (usbdonecounterslow==0) begin
-					//doesn't work reliably for some reason
-					//if (autorearm) begin
-					//	//tell them all to prime the trigger
-					//	get_ext_data=1;
-					//end
-					state=READ;
-				end
-				else usbdonecounterslow<=usbdonecounterslow-1;
+				state=READ;
 			end
 			else if (usbwaitcounter >= USB_WAIT_TIMEOUT) begin
 				// The fast-USB writer (clocked by the hat's 60 MHz clock) never finished: no hat,
@@ -1716,17 +1716,18 @@ clock_in, clk_adc, pll_locked);
   end
 
 //for debugging
-assign debug1=send_fast_usb2;//state[0];
-assign debug2=send_fast_usb2_done;//state[1];
+assign debug1=usbreq;//state[0];
+assign debug2=usback;//state[1];
 assign debug3=(usb2state[0]);
 assign debug4=(usb2state[1]);
 
 //for fast usb2
-reg send_fast_usb2=0;
-reg send_fast_usb2_done=0;
+reg usbreq=0; // (clk) toggled to ask the writer to send an event
+reg usback=0; // (usb_clk60) toggled by the writer when it has sent it
+reg [1:0] usback_s=0; // usback synchronized to clk
+reg [1:0] usbreq_s=0; // usbreq synchronized to usb_clk60
 reg do_fast_usb=0;
 reg[3:0] usbdonecounterfast=0;
-reg[3:0] usbdonecounterslow=0;
 reg [ram_width:0] SendCount_fast=0;
 reg[1:0] usb2state;
 localparam USBFAST_IDLE=0, USBFAST_BUSY=1, USBFAST_WRITE=2, USBFAST_DONE=3;
@@ -1743,9 +1744,9 @@ reg [ram_width:0] nsmp2 = 0; // for timing
 reg [2:0] SendCount_fast_chan=0;
 localparam fastusbpadding=3;
 always @(posedge usb_clk60) begin
+	usbreq_s <= {usbreq_s[0], usbreq};
 	case (usb2state)
 		USBFAST_IDLE: begin
-			send_fast_usb2_done<=0;
 			usb_wr_fast<=1;
 			usb_siwu_fast<=1;
 			if (nsmp>0) nsmp2<=nsmp+fastusbpadding;
@@ -1754,7 +1755,7 @@ always @(posedge usb_clk60) begin
 			SendCount_fast_chan<=0;
 			rdaddress_fast = wraddress_triggerpoint - triggerpoint - 2*(2**sendincrement);
 			usbdonecounterfast<=0;
-			if (send_fast_usb2) begin
+			if (usbreq_s[1]!=usback) begin // a request
 				usb2state<=USBFAST_BUSY;
 			end
 		end
@@ -1773,7 +1774,7 @@ always @(posedge usb_clk60) begin
 			if (!usb_txe_busy) begin
 				if(SendCount_fast_chan==blockstosend) begin // it's 5 (or more) blocks including the logic analyzer info
 					usb_wr_fast<=1;
-					send_fast_usb2_done<=1;
+					usback<=~usback; // done
 					usb_siwu_fast<=0;//this sends out the data to the PC immediately, without waiting for the latency timer (16 ms by default!)
 					usb2state<=USBFAST_DONE;
 				end
@@ -1796,7 +1797,7 @@ always @(posedge usb_clk60) begin
 			end
 		end
 		USBFAST_DONE: begin
-			if (usbdonecounterfast>1) usb2state<=USBFAST_IDLE;//gives a little time to make sure the processor sees the done signal
+			if (usbdonecounterfast>1) usb2state<=USBFAST_IDLE;// (holds SIWU# low for a few clocks)
 			else usbdonecounterfast<=usbdonecounterfast+1;
 		end
 	endcase
@@ -1866,43 +1867,14 @@ end
 	endcase
 	end
   
-  	//update display
-	reg [5:0] columndata;
-	reg [2:0] row;
-	reg [6:0] column;
-	reg [3:0] b;
+  	// The OLED: the screen memory is written by screenwriter, a column as each on-screen sample of the chosen channel is
+	// read out (see WRITE_EXT2); screenreset releases the OLED driver's reset after 1000 clocks.
+	reg [9:0] screenstart = 10'd0;
 	always @(posedge clk) begin
-		if (screenaddr>1000) screenreset<=1;
-		screenaddr = screenaddr + 1; // reset the screen at the beginning of the day - just once
-		row=7-screenaddr[9:7];
-		column=screenaddr[6:0];
-		
-		//if (column>44) screencolumndata[column] = 64'h0000ff;//test hack
-		//else screencolumndata[column] = 64'h000022;//test hack		
-		
-		columndata = screencolumndata[column];//the current column, 64 bits, of screen data
-		
-		//now draw this row of this column
-		if (columndata>=8*(row+1)) screendata = 8'hff; // e.g. if row=1, then if data is 16 and up, all on
-		else if (columndata>=8*row) begin // e.g. if row=1, then if data is 8-15, set the appropriate bits, e.g. 5 -> 00011111
-			screendata=8'h00; b=0;
-			while (b<8) begin
-				if (columndata[2:0]>b) screendata[b]=1;//7-b?
-				b=b+1;
-			end
-		end
-		else screendata = 8'h00; // e.g. if d=1, then if data is also not >7 (7 and down), all off
-		
-		//screendata = 8'h00;//temporarily turn off histo
-		//if (column>44) screendata = 8'hff;//test hack
-		
-		//draws the board ID
-		if (row==7 & trigDebug) begin
-			if (myid>=screenaddr[6:1] && !screenaddr[0]) screendata = 8'hfa;
-		end
-		if (row==6 & !trigDebug) begin
-			if (myid>=screenaddr[6:1] && !screenaddr[0]) screendata = 8'hfa;
-		end	
+		if (screenstart>1000) screenreset<=1;
+		else screenstart<=screenstart+10'd1;
 	end
+	screenwriter screenwriter1(.clk(clk), .req(scrreq), .col(scrcol), .h(scrh), .myid(myid), .active(screenwren),
+		.addr(screenaddr), .data(screendata));
 	
 endmodule

@@ -120,6 +120,19 @@ set_instance_assignment -name FAST_INPUT_REGISTER ON -to din1*
 set_instance_assignment -name FAST_INPUT_REGISTER ON -to din2*
 set_instance_assignment -name FAST_INPUT_REGISTER ON -to din3*
 set_instance_assignment -name FAST_INPUT_REGISTER ON -to din4*
+# The fast USB2 outputs to the hat (FT232H), each from a register in the logic next to its pin: they can't use the I/O
+# registers, because slow USB2 mode drives the same pins from clk_50, and the hat's clock (pin 134, next to WR# and
+# SIWU#) only runs in fast mode. Left to the fitter they were up to 5 columns away (and their clock with them).
+set_location_assignment LAB_X6_Y9 -to "processor:inst|usb_wr_fast"
+set_location_assignment LAB_X6_Y9 -to "processor:inst|usb_siwu_fast"
+set_location_assignment LAB_X13_Y24 -to "processor:inst|usb_dataio_fast[0]"
+set_location_assignment LAB_X30_Y22 -to "processor:inst|usb_dataio_fast[1]"
+set_location_assignment LAB_X19_Y24 -to "processor:inst|usb_dataio_fast[2]"
+set_location_assignment LAB_X19_Y24 -to "processor:inst|usb_dataio_fast[3]"
+set_location_assignment LAB_X24_Y24 -to "processor:inst|usb_dataio_fast[4]"
+set_location_assignment LAB_X27_Y24 -to "processor:inst|usb_dataio_fast[5]"
+set_location_assignment LAB_X29_Y24 -to "processor:inst|usb_dataio_fast[6]"
+set_location_assignment LAB_X29_Y24 -to "processor:inst|usb_dataio_fast[7]"
 set_location_assignment PIN_132 -to usb_wr
 set_location_assignment PIN_127 -to usb_txe_busy
 set_location_assignment PIN_134 -to usb_clk60
@@ -168,6 +181,8 @@ set_global_assignment -name SDC_FILE serial1.sdc
 set_global_assignment -name VERILOG_FILE oscillo.v
 set_global_assignment -name VERILOG_FILE serialprocessor.v
 set_global_assignment -name VERILOG_FILE serialprocessor_slave.v
+set_global_assignment -name VERILOG_FILE screenwriter.v
+set_global_assignment -name VERILOG_FILE oledball.v
 set_global_assignment -name VHDL_FILE SSD1306.vhd
 set_global_assignment -name VHDL_FILE SPI.vhd
 set_global_assignment -name VHDL_FILE i2c_master.vhd

@@ -80,6 +80,7 @@ def libinit(skipfirst):
         with contextlib.redirect_stdout(out):
             d = L.Haasoscope(); d.serport = port; d.usbport = []
             d.openusbports = lambda: False # (no USB2)
+            d.openfastusbports = lambda: False
             ok = d.setup_connections() and d.init()
             d.ser.close() # (not d.cleanup(), which would shut the ADCs down)
     finally:

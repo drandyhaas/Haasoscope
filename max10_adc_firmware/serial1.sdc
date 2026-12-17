@@ -83,13 +83,25 @@ if {$::quartus(nameofexecutable) == "quartus_fit"} {
 set_false_path -from [get_ports 232_in*]
 set_input_delay -clock { clk_50 } 1 [get_ports i2c_*]
 
-set_input_delay -clock { usb_clk60 } 1 {usb_txe_busy usb_rxf}
+# The USB2 hat (FT232H) in fast mode, its synchronous 245 FIFO, timed against its 60 MHz CLKOUT (usb_clk60) with the
+# datasheet's numbers (docs/USB2 FT232H.pdf, table 4.1): TXE# and RXF# change 0-9 ns after CLKOUT (t4, t11), and the
+# write data and WR# must be set up 7.5 ns before it (t12, t14), with no hold (t13, t15); 0.4 ns more for the board's
+# traces. SIWU# is taken the same way. (They were 1 ns placeholders, so the fitter didn't work for them: the outputs
+# missed setup by up to 3.2 ns at the slow corner.) With their registers placed next to their pins (serial1.qsf), WR#
+# and SIWU# meet it; the data pins miss it by up to 0.28 ns at the slow 85 C corner only (they pass at slow 0 C): their
+# clock comes from pin 134, which can't drive a global clock, through 3.1 ns of routing across the chip, and the pins
+# are shared with the OLED (a mux). Registering them in the I/O cells would fix it, but slow mode uses the same pins
+# from clk_50, and the hat's clock only runs in fast mode. In slow mode (the asynchronous 245 FIFO, which has no CLKOUT) the
+# same pins come from clk_50, paced by the state machine (WR# is low for many clocks): the 1 ns clk_50 delays below
+# are placeholders that only keep those paths timed. TXE# goes to clk_50 through a synchronizer.
+set_input_delay -clock { usb_clk60 } -max 9 {usb_txe_busy usb_rxf}
+set_input_delay -clock { usb_clk60 } -min 0 {usb_txe_busy usb_rxf}
 
 # The trigger inputs from the neighbouring boards (trig_in*) and the external trigger come from other boards' clocks
-# (the same frequency, but at a phase set by each board's clock phase calibration, not by placement here), and the
-# trigger board's calibration signal (spareleft) is asynchronous: not timed (the 1 ns input delays were made up, like
-# the ADC data's). Each goes into one register first (spareleft into a synchronizer), so registers can't disagree.
-set_false_path -from [get_ports {ext_trig_in spareleft trig_in*}]
+# (the same frequency, but at a phase set by each board's clock phase calibration, not by placement here): not timed
+# (the 1 ns input delays were made up, like the ADC data's). Each goes into one register first, so registers can't
+# disagree. (spareleft, the trigger board's calibration signal, is unused since v33, and spareright is held low.)
+set_false_path -from [get_ports {ext_trig_in trig_in*}]
 
 # The ADC data (din1-4) go straight into the I/O cells' input registers (FAST_INPUT_REGISTER in serial1.qsf), clocked
 # by the PLL outputs that also clock the ADCs (clk_flash_out, clk_flash_out_2), so when they are sampled is set by the
@@ -121,16 +133,17 @@ set_output_delay -clock { clk_50 } 1 [get_ports i2c_*]
 set_max_delay -from [get_ports {clock_ext_osc clock_in}] -to [get_ports outclk_pin] 6.6
 
 set_output_delay -clock { clk_50 } 1 [get_ports pin_*]
-set_output_delay -clock { usb_clk60 } 1 [get_ports pin_*] -add_delay
+set_output_delay -clock { usb_clk60 } -max 7.9 [get_ports pin_*] -add_delay
+set_output_delay -clock { usb_clk60 } -min 0 [get_ports pin_*] -add_delay
 
-set_output_delay -clock { clk_mainadc } -1 [get_ports spareright]
 set_output_delay -clock { clk_mainadc } -1 [get_ports trigout*]
 set_output_delay -clock { clk_mainadc } -2 [get_ports trig_out*]
 
 set_output_delay -clock { clk_50 } -min 1 {usb_wr usb_siwu usb_pwrsv usb_oe usb_rd}
 set_output_delay -clock { clk_50 } -max 1 {usb_wr usb_siwu usb_pwrsv usb_oe usb_rd}
-set_output_delay -clock { usb_clk60 } -min 1 {usb_wr usb_siwu usb_pwrsv usb_oe usb_rd} -add_delay
-set_output_delay -clock { usb_clk60 } -max 1 {usb_wr usb_siwu usb_pwrsv usb_oe usb_rd} -add_delay
+set_output_delay -clock { usb_clk60 } -min 0 {usb_wr usb_siwu} -add_delay
+set_output_delay -clock { usb_clk60 } -max 7.9 {usb_wr usb_siwu} -add_delay
+# (usb_pwrsv, usb_oe and usb_rd are held high: nothing to time)
 # clk_flash_out(_2) are the ADCs' clocks, from the PLL (through the global clock network) to their pins: clocks, not data
 # (they had output delays, and setup and hold multicycles of 2, which also relaxed hold by a whole cycle)
 set_false_path -to [get_ports {clk_flash_out clk_flash_out_2}]

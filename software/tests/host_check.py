@@ -14,6 +14,9 @@ usage: python host_check.py
   exit      a startup that quits because a board doesn't send its unique ID turns the ADCs off first (they were left on).
   rates     before firmware 32, with the rolling trigger off, the trigger rates aren't read (the board ignores commands
             while it waits for a trigger), and old numbers aren't shown as new.
+  usb2      which USB2 mode the library picks: fast when a hat can do it, else slow on the hat's serial port (not on a
+            HaasoscopePro's FT232H), none when there's no hat; ports set by hand are used as they are; and going from
+            fast to slow releases the fast connections and takes the hats' serial ports.
 """
 import os, sys, io, contextlib
 import numpy as np
@@ -137,6 +140,56 @@ for fw, rolling, wantread in ((30, False, False), (30, True, True), (32, False, 
     shown = 'Trigger rates per board' in text
     check(read == wantread and shown == wantread,
           f'firmware {fw}, rolling {rolling}: counters {"read" if read else "not read"}, rates {"shown" if shown else "not shown"}')
+
+print('usb2:')
+class FakePort: # what serial.tools.list_ports.comports() lists
+    def __init__(self, device, description, hwid, serial_number=None, product=None):
+        self.device, self.description, self.hwid, self.serial_number, self.product = device, description, hwid, serial_number, product
+    def __lt__(self, other): return self.device < other.device
+board = FakePort('COM6', 'USB-SERIAL CH340 (COM6)', 'USB VID:PID=1A86:7523 SER=')
+hat = FakePort('COM9', 'USB Serial Port (COM9)', 'USB VID:PID=0403:6014 SER=FTHAT123', 'FTHAT123')
+pro = FakePort('COM7', 'USB Serial Port (COM7)', 'USB VID:PID=0403:6014 SER=FT9OSK9J_V1', 'FT9OSK9J_V1')
+descs = {'FTHAT1234': 'Haasoscope USB2', 'FT9OSK9J_v1.10': 'HaasoscopePro USB2'}
+def connect(ports, fast, usbport=None, autofast=True):
+    # setup_connections with these ports, a fast USB2 hat or not; returns the scope, and what openusbports was given
+    L.serial.tools.list_ports.comports = lambda: list(ports)
+    L.Serial = lambda *a, **k: FakeSer(); L.ftdidescriptions = lambda: dict(descs)
+    d = scope(); d.try_low_latency = lambda: None; d.autofastusb = autofast
+    if usbport is not None: d.usbport = list(usbport)
+    got = {'fastasked': False, 'slowports': None}
+    def openfast():
+        got['fastasked'] = True
+        if fast: d.usbser.append('fast handle')
+        return fast
+    def openslow(): got['slowports'] = list(d.usbport); return False
+    d.openfastusbports = openfast; d.openusbports = openslow
+    with contextlib.redirect_stdout(io.StringIO()): ok = d.setup_connections()
+    return d, got, ok
+d, got, ok = connect([board, hat, pro], fast=True)
+check(ok and d.dofastusb and d.dousbparallel and got['slowports'] is None, 'a hat that can do fast USB2: fast, and no slow ports opened')
+d, got, ok = connect([board, hat, pro], fast=False)
+check(ok and not d.dofastusb and got['slowports'] == ['COM9'], f"a hat that can't: slow on its port {got['slowports']} (expect ['COM9'], not the HaasoscopePro's COM7)")
+d, got, ok = connect([board, pro], fast=False)
+check(ok and not d.dofastusb and got['slowports'] == [], f"only a HaasoscopePro: no USB2 ports {got['slowports']}")
+d, got, ok = connect([board, hat], fast=True, usbport=['COM12'])
+check(ok and not got['fastasked'] and not d.dofastusb and got['slowports'] == ['COM12'], 'USB2 ports set by hand: slow on those, no fast attempt')
+d, got, ok = connect([board, hat], fast=True, autofast=False)
+check(ok and not got['fastasked'] and got['slowports'] == ['COM9'], 'autofastusb off: slow')
+d, got, ok = connect([board, hat], fast=True)
+class FakeFtd:
+    def __init__(self): self.calls = []
+    def setBitMode(self, mask, mode): self.calls.append(('mode', mode))
+    def close(self): self.calls.append('close')
+h = FakeFtd(); d.usbser = [h]; d.usbsern = [0]; d.usbsermap = [0]
+fastftd = L.useftd2xx; L.useftd2xx = True
+with contextlib.redirect_stdout(io.StringIO()): d.fastusbtoslow()
+L.useftd2xx = fastftd
+check(h.calls == [('mode', 0), 'close'] and d.usbser == [] and not d.dofastusb and not d.dousbparallel and d.usbport == ['COM9'],
+      f'fast to slow: the hat reset and closed {h.calls}, slow on {d.usbport}')
+check(L.ishaasoscopehat(b'Haasoscope USB2') and not L.ishaasoscopehat('HaasoscopePro USB2') and not L.ishaasoscopehat('Single RS232-HS'),
+      'a hat by its description, not a HaasoscopePro')
+check(L.ftdidescription({'': '', 'A': 'x', 'FT9OSK9J_v1.10': 'p'}, 'FT9OSK9J_V1') == 'p' and L.ftdidescription({'': '', 'A': 'x'}, 'AB12') == '',
+      "serial numbers matched in full or by 8+ characters (Windows cuts them short), not by an empty or 1-letter one")
 
 print('all checks OK' if nfail == 0 else f'{nfail} checks FAILED')
 sys.exit(1 if nfail else 0)

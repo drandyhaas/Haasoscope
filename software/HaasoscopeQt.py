@@ -147,8 +147,6 @@ class MainWindow(TemplateBaseClass):
         
         chanonboard = d.selectedchannel%HaasoscopeLibQt.num_chan_per_board
         theboard = HaasoscopeLibQt.num_board-1-int(d.selectedchannel/HaasoscopeLibQt.num_chan_per_board)
-        if trigboard is not None and trigboard.extclock: # (the window is made before the trigger board is opened)
-            if trigboard.histostosend != theboard: trigboard.set_histostosend(theboard)
 
         if d.havereadswitchdata:
             if d.testBit(d.switchpos[theboard],chanonboard):   self.ui.ohmCheck.setCheckState(QtCore.Qt.Unchecked)
@@ -293,12 +291,9 @@ class MainWindow(TemplateBaseClass):
         if event.key()==QtCore.Qt.Key_Down: self.downpos()
         if event.key()==QtCore.Qt.Key_Left: self.timefast()
         if event.key()==QtCore.Qt.Key_Right: self.timeslow()
-        if event.key()==QtCore.Qt.Key_1 and trigboardport!="": trigboard.set_prescale(0.1)
-        if event.key()==QtCore.Qt.Key_2 and trigboardport!="": trigboard.set_prescale(0.2)
-        # (I stepped the selected board's clock phase, shift+I the trigger board's, and C toggled the fast USB2
-        # cross-check, which stopped acquisition without -fastusb: removed, so a stray key press can't do that.
-        # d.increment_clk_phase, trigboard.increment_trig_board_clock_phase and d.toggle_checkfastusbwriting
-        # remain for scripts.)
+        # (I stepped the selected board's clock phase and C toggled the fast USB2 cross-check, which stopped
+        # acquisition without -fastusb: removed, so a stray key press can't do that. d.increment_clk_phase and
+        # d.toggle_checkfastusbwriting remain for scripts.)
 
     def actionRead_from_file(self):
         d.readcalib()
@@ -312,7 +307,6 @@ class MainWindow(TemplateBaseClass):
 
     def actionOutput_clk_left(self):
         d.toggle_clk_last()
-        if trigboardport!="": trigboard.setclock(True)
 
     def actionAllow_same_chan_coin(self):
         d.toggle_allow_same_chan_coin()
@@ -443,8 +437,6 @@ class MainWindow(TemplateBaseClass):
     def rolling(self):
         d.rolltrigger = not d.rolltrigger
         d.tellrolltrig(d.rolltrigger)
-        if trigboardport!="":
-            trigboard.togglerolling()
         self.ui.rollingButton.setChecked(d.rolltrigger)
         if d.rolltrigger: self.ui.rollingButton.setText("Rolling/Auto")
         else: self.ui.rollingButton.setText("Normal")
@@ -665,7 +657,6 @@ class MainWindow(TemplateBaseClass):
         # left open is incomplete, and an FFT or persist window left open keeps the program running.
         steps = [self.outf.close] if self.savetofile else []
         steps += [getattr(self,w).close for w in ("fftui","persistui") if hasattr(self,w)]
-        if trigboard is not None: steps.append(trigboard.cleanup)
         steps.append(d.cleanup)
         for step in steps:
             try: step()
@@ -693,10 +684,8 @@ class MainWindow(TemplateBaseClass):
             try: self.outf.close() # so the record file is complete
             except Exception: traceback.print_exc()
             self.savetofile = False
-        tb = globals().get("trigboard") # (may not have been made yet)
-        for cleanup in ([tb.cleanup] if trigboardport!="" and tb is not None else []) + [d.cleanup]:
-            try: cleanup()
-            except Exception: traceback.print_exc()
+        try: d.cleanup()
+        except Exception: traceback.print_exc()
         QtCore.QTimer.singleShot(0, lambda: QtWidgets.QApplication.exit(1)) # (queued, so it also works before app.exec_() runs)
 
     decodelabels = []
@@ -901,13 +890,6 @@ class MainWindow(TemplateBaseClass):
             d.tellrolltrig(d.rolltrigger) #because sometimes the message had been lost
             self.ui.textBrowser.setText(d.chantext())
             self.ui.textBrowser.append("trigger threshold: " + str(round(self.hline,3)))
-            if trigboardport!="" and trigboard.extclock:
-                delaycounters = trigboard.get_delaycounters() # None after a short read
-                self.ui.textBrowser.append("delay counters: "+str(delaycounters))
-                self.ui.textBrowser.append(trigboard.get_histos())
-                for b in range(HaasoscopeLibQt.num_board):
-                    if delaycounters is not None and b<len(delaycounters) and not delaycounters[b]:
-                        d.increment_clk_phase(b,30) # increment clk of that board by 30*100ps=3ns
         except Exception:
             traceback.print_exc() # a hiccup here shouldn't kill the once-a-second timer
         finally:
@@ -915,7 +897,6 @@ class MainWindow(TemplateBaseClass):
 
 if __name__ == '__main__':
     import libs.HaasoscopeLibQt as HaasoscopeLibQt
-    import libs.HaasoscopeTrigLibQt as HaasoscopeTrigLibQt
 
     print('Argument List:', str(sys.argv))
     for a in sys.argv:
@@ -951,18 +932,14 @@ if __name__ == '__main__':
     d = HaasoscopeLibQt.Haasoscope()
 
     script=""
-    trigboardport = ""
-    trigboard = None # opened after the window is made, if -t<port> was given
     for a in sys.argv:
         if a[0] == "-":
             #print(a)
             if a[1:3] == "mt":
                 d.domt=True
                 print("domt set to",d.domt)
-            elif a[1:8] == "fastusb":
-                d.dofastusb = True
-                d.dousbparallel = True
-                print("dofastusb", d.dofastusb, "and dousbparallel", d.dousbparallel)
+            elif a[1:8] == "fastusb": # (no longer needed: fast USB2 is used whenever a hat can do it)
+                print("-fastusb: fast USB2 is now used whenever the USB2 hat can do it")
             elif a[1:7] == "script": #eg: -scriptmysetup.py will run those commands after setup
                 script = str(a[7:])
                 print("script set to", script)
@@ -977,13 +954,10 @@ if __name__ == '__main__':
             elif a[1] == "p":
                 d.serport = a[2:]
                 print("serial port manually set to", d.serport)
-            elif a[1] == "t":
-                trigboardport = a[2:]
-                print("trigboardport set to", trigboardport)            
+            elif a[1] == "t": # (-t<port> and -tauto were for the trigger board, which is no longer supported)
+                print(a, "ignored: the trigger board is no longer supported")
 
-    if d.domt and not d.dofastusb:
-        print("mt option is only for fastusb - exiting!")
-        sys.exit(1)
+    # (-mt needs fast USB2, which is only known once the hat is found: init ignores it otherwise)
 
     print("Python version", sys.version)
     app = QtWidgets.QApplication.instance()
@@ -1009,22 +983,6 @@ if __name__ == '__main__':
         if not d.setup_connections():
             print("Exiting now - failed setup_connections!")
             sys.exit(1)
-        if trigboardport!="":
-            # -tauto: try each CP2102 serial port (ESP32 boards use it too) until one answers like a trigger board
-            for port in (d.trigserports if trigboardport=="auto" else [trigboardport]):
-                try: tb = HaasoscopeTrigLibQt.HaasoscopeTrig(port)
-                except SerialException:
-                    print("could not open",port); continue
-                if tb.get_firmware_version():
-                    trigboard, trigboardport = tb, port
-                    break
-                tb.ser.close()
-            if trigboard is None:
-                print("no trigger board found (on the CP2102 serial ports)" if trigboardport=="auto" else "couldn't get trigboard firmware version","- exiting!")
-                d.cleanup()
-                sys.exit(1)
-            trigboard.setrngseed()
-            trigboard.set_prescale(1.0)
         if not d.init():
             print("Exiting now - failed init!")
             d.cleanup()

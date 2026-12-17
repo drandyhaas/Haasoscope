@@ -29,7 +29,7 @@ def power_cycle():
 
 def run():
     # Command to run
-    cmd = 'python HaasoscopeQt.py -r13 -b6 -fastusb -scriptcern.py'.split(' ')
+    cmd = 'python HaasoscopeQt.py -r13 -b6 -scriptcern.py'.split(' ')
 
     while True:
         sleep(5)

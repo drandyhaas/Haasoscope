@@ -27,6 +27,7 @@ def quiet(f, *a):
 
 d = H.Haasoscope(); d.serport = port
 d.openusbports = lambda: False # serial readout only
+d.openfastusbports = lambda: False
 with contextlib.redirect_stdout(io.StringIO()):
     ok = d.setup_connections() and d.init()
 if not ok: print('could not set up the board'); sys.exit(1)
@@ -82,6 +83,7 @@ print('speed:')
 acquire('the same event again (readout only)', 3 * nev, prime=False)
 acquire('a new event each time, like the GUI', 30, prime=True)
 print('normal triggering, no trigger:')
+quiet(d.settriggerthresh, 15) # (to 240 raw, out of the channels' reach: a baseline can sit right under the default 128, and its noise then fires the trigger)
 quiet(d.tellrolltrig, False); time.sleep(0.05)
 d.nretries = 0; outs = []; t0 = time.perf_counter()
 for i in range(3):
@@ -89,6 +91,7 @@ for i in range(3):
 check(all(outs) and d.nretries == 0, f'3 requests: timed out {outs}, re-requests {d.nretries}, {time.perf_counter() - t0:.2f} s')
 time.sleep(2.1) # the board waits up to 2 s for a trigger, ignoring commands
 quiet(d.tellrolltrig, True); time.sleep(0.05); quiet(d.drain_serial)
+quiet(d.settriggerthresh, 127) # (back to the default, 128 raw)
 acquire('rolling again', 10, prime=True)
 quiet(d.cleanup)
 print('all checks OK' if nfail == 0 else f'{nfail} checks FAILED')

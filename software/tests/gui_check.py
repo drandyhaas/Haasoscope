@@ -147,5 +147,5 @@ code = None
 try: runpy.run_path(os.path.join(sw, 'HaasoscopeQt.py'), run_name='__main__')
 except SystemExit as e: code = e.code
 check(code == 1, f'after a serial error the GUI quit with exit code {code} (expect 1)')
-print('all checks OK' if nfail == 0 else f'{nfail} checks FAILED')
+print('all checks OK' if nfail == 0 else f'{nfail} checks FAILED', flush=True)
 os._exit(1 if nfail else 0) # (without waiting for Qt's teardown)

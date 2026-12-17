@@ -65,6 +65,35 @@ if enable_fastusb:
         print("Warning... fastusb drivers not installed?")
         enable_fastusb=False
 
+def ftdreadee(dev, offset): # an EEPROM word of an open ftd2xx device (the ftd2xx package doesn't wrap FT_ReadEE)
+    import ctypes, ftd2xx._ftd2xx as _ft
+    from ftd2xx.ftd2xx import call_ft
+    value = _ft.WORD()
+    call_ft(_ft.FT_ReadEE, dev.handle, _ft.DWORD(offset), ctypes.byref(value))
+    return value.value
+
+def ishaasoscopehat(description): # a Haasoscope USB2 hat's FT232H, by the description in its EEPROM
+    if isinstance(description, bytes): description = description.decode(errors="replace")
+    return "Haasoscope" in description and "HaasoscopePro" not in description # (a HaasoscopePro's says "HaasoscopePro USB2")
+
+def ftdidescriptions(): # {serial number: description} of the FTDI chips attached, where a driver can tell (without opening them)
+    found = {}
+    try:
+        if enable_fastusb and useftd2xx:
+            for i in range(ftd.createDeviceInfoList()):
+                info = ftd.getDeviceInfoDetail(i)
+                found[info["serial"].decode(errors="replace")] = info["description"].decode(errors="replace")
+    except Exception as e: print("can't list the FTDI devices:",e)
+    return found
+
+def ftdidescription(found, serial): # (Windows gives the serial port's serial number cut short, e.g. FT9OSK9J_V1 for FT9OSK9J_v1.10)
+    if not serial: return ""
+    b = serial.upper()
+    for s, desc in found.items():
+        a = s.upper()
+        if a == b or (min(len(a), len(b)) >= 8 and (a.startswith(b) or b.startswith(a))): return desc
+    return ""
+
 # Always provide a module-level DeviceError so `except DeviceError` clauses (here
 # and in HaasoscopeQt.py) never raise NameError on platforms/builds where ftd2xx
 # isn't imported - on macOS/Linux we use pyftdi, which doesn't define DeviceError.
@@ -92,7 +121,6 @@ class Haasoscope():
         self.boarddeaf = {} # {board: time until which it may ignore commands}, for event requests that got no event back (see waitforboardidle)
         self.clkrate=125.0 # ADC sample rate in MHz
         self.serport="" # the name of the serial port on your computer, connected to Haasoscope, like /dev/ttyUSB0 or COM8, leave blank to detect automatically!
-        self.trigserport=''
         self.usbport=[] # the names of the USB2 ports on your computer, connected to Haasoscope, leave blank to detect automatically!
         self.usbser=[]
         self.usbsern=[]
@@ -114,7 +142,9 @@ class Haasoscope():
         self.downsample=2 #adc speed reduction, log 2... so 0 (none), 1(factor 2), 2(factor 4), etc.
         self.dofft=False #drawing the FFT plot
         self.dousb=False #whether to use USB2 output
-        self.dofastusb=False #whether to do sync 245 fifo mode on usb2 (need to reprogram ft232h hat) (experimental)
+        self.dofastusb=False #whether USB2 is in fast mode (the FT232H's sync 245 FIFO): chosen in setup_connections
+        self.autofastusb=True # use fast USB2 when a hat can do it: its EEPROM set to 245 FIFO, and ftd2xx (Windows) or pyftdi installed; slow USB2 otherwise
+        self.hatports=[] # the USB2 hats' serial ports, for slow USB2 (found by setup_connections)
         self.fastusbpadding=4 #number of bytes added total (start and end) to each channel in fastusb mode
         self.fastusbendpadding=2 #number of bytes added to the end of each channel in fastusb mode
         self.dousbparallel=False #whether to tell all board to read out over USB2 in parallel (experimental)
@@ -2211,6 +2241,11 @@ class Haasoscope():
             self.setupi2c() # sets all ports to be outputs
             self.checksettings() # check the boards got the settings above (firmware 32+)
             self.checkboards() # and check they came up as set (over serial, so before USB2 is switched on)
+            if self.dofastusb and self.minfirmwareversion<=17:
+                print("firmware",self.minfirmwareversion,"can't do fast USB2 (it needs 18+): slow USB2")
+                self.fastusbtoslow(); self.openusbports()
+            if self.domt and not self.dofastusb:
+                print("-mt needs fast USB2: ignored"); self.domt = False
             if self.dofastusb: self.toggle_fastusb()
             self.toggledousb() # switch to USB2 connection for readout of events, if available
             self.xydata=np.empty([int(num_chan_per_board*num_board),2,int(self.num_samples-1)],dtype=float)
@@ -2238,8 +2273,14 @@ class Haasoscope():
                     pro.start()
             if self.dousb:
                 if not self.makeusbsermap(): # figure out which usb connection has which board's data
-                    if self.dofastusb or self.domt: return False
-                    self.usb2fallback() # carry on with serial readout; USB2 can be retried later from the GUI
+                    if self.domt: return False
+                    if self.dofastusb: # no board data over fast USB2: try slow USB2, then serial
+                        print("no board data over fast USB2 - trying slow USB2")
+                        self.toggledousb() # (USB2 readout off, 137)
+                        self.toggle_fastusb() # (and the board's fast USB2 writer, 58)
+                        self.fastusbtoslow()
+                        self.enableusb2() # (back to serial readout if no data comes over that either)
+                    else: self.usb2fallback() # carry on with serial readout; USB2 can be retried later from the GUI
             self.getIDs() # get the unique ID of each board, for calibration etc.
             self.readcalib() # get the calibrated DAC values for each board; if it fails then use defaults
             if self.dotriggercounter > 0 and self.minfirmwareversion >= 22: # initialize the trigger rate counter to 0
@@ -2277,16 +2318,18 @@ class Haasoscope():
         serialrate=adjustedbrate/11./(self.num_bytes*num_board+len(max10adcchans)*2*self.nsamp) #including start+2stop bits
         print("rate theoretically",round(serialrate,2),"Hz over serial")
         ports = list(serial.tools.list_ports.comports()); ports.sort(reverse=True)
-        autofindusbports = len(self.usbport)==0 and not self.dofastusb
+        self.autousbport = len(self.usbport)==0 # (set by hand: slow USB2 on those ports)
         boardports = [] # CH340s: the boards' serial port (Arduino clones use it too)
-        self.trigserports = [] # CP2102s: the trigger board's (ESP32 boards use it too); -tauto tries each in turn
-        for port_no, description, address in ports:
+        ftdidesc = ftdidescriptions() # (FTDI chips' descriptions by serial number, where a driver can tell)
+        self.hatports = []
+        for p in ports:
+            port_no, description, address = p.device, p.description, p.hwid
             print(port_no,":",description,":",address)
             if '1A86:7523' in address.upper(): boardports.append(port_no)
-            if '10C4:EA60' in address.upper() or 'CP2102 USB to UART Bridge Controller' in description: self.trigserports.append(port_no)
-            if autofindusbports:
-                if "Haasoscope" in description or "0403:6014" in address: self.usbport.append(port_no)
-        if self.trigserport=="" and self.trigserports: self.trigserport = self.trigserports[0]
+            if "Haasoscope" in description or "0403:6014" in address: # a USB2 hat's FT232H (or another FT232H)
+                desc = str(p.product or "") + " " + description + " " + ftdidescription(ftdidesc, p.serial_number)
+                if "HaasoscopePro" in desc: print("  (a HaasoscopePro's: not a USB2 hat)"); continue
+                self.hatports.append(port_no)
         if self.serport=="" and boardports:
             self.serport = boardports[0] if len(boardports)==1 else self.findboardport(boardports)
         if self.serport!="":
@@ -2297,36 +2340,79 @@ class Haasoscope():
             print("connected serial to",self.serport,", timeout",self.sertimeout,"seconds")
             self.try_low_latency() # proper host-side fix for high-baud byte loss (no throttling)
         else: self.ser=""
-        self.openusbports() # (no USB2 port is fine: events then come over serial)
-        if enable_fastusb and self.dofastusb and useftd2xx and ftd.listDevices():
-            for ftd_n in range(len(ftd.listDevices())):
-                if str(ftd.getDeviceInfoDetail(ftd_n)["description"]).find("Haasoscope")>=0:
-                    ftd_d = ftd.open(ftd_n)
-                    print("Adding ftd usb2 device:",ftd_d.getDeviceInfo())
-                    ftd_d.setTimeouts(1000, 1000)
-                    ftd_d.setBitMode(0xff, 0x40)
-                    ftd_d.setUSBParameters(0x10000, 0x10000)
-                    ftd_d.setLatencyTimer(1)
-                    ftd_d.purge(ftd.defines.PURGE_RX)
-                    ftd_d.purge(ftd.defines.PURGE_TX)
-                    self.usbser.append(ftd_d)
-                    self.usbsern.append(ftd_n)
-        elif self.dofastusb and useftdi:
-            for devi in Ftdi.list_devices():
-                if str(devi[0].description).find("Haasoscope") >= 0:
-                    ftd_n = devi[0].sn
-                    ftd_d = Ftdi.create_from_url("ftdi://::"+ftd_n+"/1")
-                    print("Adding ftdi usb2 device:", ftd_n)
-                    ftd_d.reset()
-                    # ftd_d.ftdi_fn.setTimeouts(1000, 1000)
-                    ftd_d.set_bitmode(0xff,Ftdi.BitMode.SYNCFF)
-                    ftd_d.read_data_set_chunksize( int((self.num_bytes + self.fastusbpadding*num_chan_per_board) * 514/512 + 100) )
-                    ftd_d.set_latency_timer(1)
-                    ftd_d.purge_buffers()
-                    self.usbser.append(ftd_d)
-                    self.usbsern.append(ftd_n)
+        # USB2: fast (the hats' sync 245 FIFO, through ftd2xx or pyftdi) when a hat can do it, else slow (its serial port)
+        if enable_fastusb and (self.dofastusb or (self.autofastusb and self.autousbport)) and self.openfastusbports():
+            self.dofastusb = True; self.dousbparallel = True
+            print("fast USB2 on",len(self.usbser),"hat(s)")
+        else:
+            if self.dofastusb: print("no USB2 hat that can do fast USB2: slow USB2 if there is a hat")
+            self.dofastusb = False; self.dousbparallel = False
+            if self.autousbport: self.usbport = list(self.hatports)
+            self.openusbports() # (no USB2 port is fine: events then come over serial)
         if self.serport=="": print("No serial COM port opened!"); return False
         return True
+
+    def openfastusbports(self): # open the USB2 hats that can do fast USB2, in sync 245 FIFO mode; returns whether any opened
+        # A hat's FT232H has "Haasoscope" in its description (not "HaasoscopePro": that's another instrument's), and for
+        # sync 245 FIFO its EEPROM must be set to 245 FIFO (the channel type, the low 4 bits of EEPROM byte 0, is 1). If
+        # the EEPROM can't be read it's tried anyway: init goes on to slow USB2 if no board data comes over it.
+        if useftd2xx:
+            try: n = ftd.createDeviceInfoList()
+            except DeviceError as e: print("can't list the FTDI devices:",e); return False
+            for ftd_n in range(n):
+                desc = ftd.getDeviceInfoDetail(ftd_n)["description"].decode(errors="replace")
+                if not ishaasoscopehat(desc): continue
+                try: ftd_d = ftd.open(ftd_n)
+                except DeviceError as e: print("could not open the USB2 hat",desc,"(",e,")"); continue
+                try: mode = ftdreadee(ftd_d, 0) & 0x0F
+                except Exception: mode = None
+                if mode is not None and mode != 1:
+                    print("the USB2 hat",desc,"isn't set to 245 FIFO in its EEPROM (channel type",mode,"): no fast USB2")
+                    ftd_d.close(); continue
+                print("Adding ftd usb2 device:",ftd_d.getDeviceInfo())
+                ftd_d.setTimeouts(1000, 1000)
+                ftd_d.setBitMode(0xff, 0x40)
+                ftd_d.setUSBParameters(0x10000, 0x10000)
+                ftd_d.setLatencyTimer(1)
+                ftd_d.purge(ftd.defines.PURGE_RX)
+                ftd_d.purge(ftd.defines.PURGE_TX)
+                self.usbser.append(ftd_d)
+                self.usbsern.append(ftd_n)
+        elif useftdi:
+            try: devices = Ftdi.list_devices()
+            except Exception as e: print("can't list the FTDI devices:",e); return False
+            for devi in devices:
+                if not ishaasoscopehat(devi[0].description): continue
+                ftd_n = devi[0].sn
+                try:
+                    ftd_d = Ftdi.create_from_url("ftdi://::"+ftd_n+"/1")
+                except Exception as e: print("could not open the USB2 hat",ftd_n,"(",e,")"); continue
+                try: mode = ftd_d.read_eeprom(0, 2)[0] & 0x0F
+                except Exception: mode = None
+                if mode is not None and mode != 1:
+                    print("the USB2 hat",ftd_n,"isn't set to 245 FIFO in its EEPROM (channel type",mode,"): no fast USB2")
+                    ftd_d.close(); continue
+                print("Adding ftdi usb2 device:", ftd_n)
+                ftd_d.reset()
+                ftd_d.set_bitmode(0xff,Ftdi.BitMode.SYNCFF)
+                ftd_d.read_data_set_chunksize( int((self.num_bytes + self.fastusbpadding*num_chan_per_board) * 514/512 + 100) )
+                ftd_d.set_latency_timer(1)
+                ftd_d.purge_buffers()
+                self.usbser.append(ftd_d)
+                self.usbsern.append(ftd_n)
+        return len(self.usbser)>0
+
+    def fastusbtoslow(self): # stop using fast USB2 (the hats' handles in sync FIFO mode), so slow USB2 can have their serial ports
+        for p in self.usbser:
+            try:
+                if useftd2xx: p.setBitMode(0xff, 0x00) # (back to the mode its EEPROM sets)
+                elif useftdi: p.set_bitmode(0xff, Ftdi.BitMode.RESET)
+            except Exception as e: print("resetting a fast USB2 hat:",e)
+            try: p.close()
+            except Exception as e: print("closing a fast USB2 hat:",e)
+        self.usbser=[]; self.usbsern=[]; self.usbsermap=[]
+        self.dofastusb=False; self.dousbparallel=False
+        if self.autousbport: self.usbport = list(self.hatports)
 
     def findboardport(self, ports):
         # Several CH340 serial ports: open each in turn and ask for the firmware version (147), and take the first that

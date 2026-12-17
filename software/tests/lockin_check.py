@@ -20,6 +20,7 @@ import libs.HaasoscopeLibQt as H
 port = sys.argv[1]
 d = H.Haasoscope(); d.serport = port
 d.openusbports = lambda: False # serial readout only
+d.openfastusbports = lambda: False
 with contextlib.redirect_stdout(io.StringIO()):
     ok = d.setup_connections() and d.init()
 if not ok: print('could not set up the board'); sys.exit(1)

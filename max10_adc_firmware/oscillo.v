@@ -259,56 +259,23 @@ if (noselftrig) trig_out[1] = trig_in[1]; // we trigger out to the right if we g
 else if (imthelast) trig_out[1] = selftrig; // we trigger out to the right if we triggered ourselves
 else trig_out[1] = trig_in[1]||selftrig; // we trigger out to the right if we got a trig in towards the right, or we triggered ourselves
 
-reg Ttrig[4]; // whether to fire each of the 4 trigger bits
-reg[3:0] Tcounter[4]; // counters for the output trigger bits (to hold them high for a while after a trigger)
-reg[7:0] Tcounter_test_countdown; // use for sending 50 test triggers
 output reg[7:0] delaycounter;
-reg[7:0] spareleftcounter;
-// spareleft (the trigger board's calibration signal) is asynchronous and drives several registers below: synchronize
-// it first, so they all see the same value (it then waits 205 clocks anyway)
-reg[1:0] spareleft_s=0;
-always @(posedge clk_flash) spareleft_s <= {spareleft_s[0], spareleft};
-always @(posedge clk_flash) begin
-	if (spareleft_s[1]) begin
-		if (spareleftcounter<205) begin
-			spareleftcounter<=spareleftcounter+1; // delays for 205 ticks, to wait for trigger board to be ready for counting (it was waiting for all normal triggers from all boards to cease)
-			Ttrig[0]<=0; Ttrig[1]<=0; Ttrig[2]<=0; Ttrig[3]<=0; // no pulses yet
-			Tcounter[0]<=0; Tcounter[1]<=0; Tcounter[2]<=0; Tcounter[3]<=0; //reset trig counters
-		end
-		else begin
-			Ttrig[0] <= (Tcounter_test_countdown!=0); // for calibration (clock skew) we fire trigger 0
-			if (Tcounter_test_countdown) Tcounter_test_countdown <= Tcounter_test_countdown-1;
-		end
-	end
-	else begin
-		i=0; while (i<4) begin
-			if (selftrigtemp[i]) Tcounter[i]<=4; // will count down from 4 to send the trigger out once
-			else if (Tcounter[i]) Tcounter[i]<=Tcounter[i]-1;
-			Ttrig[i] <= (Tcounter[i]>0);
-			i=i+1;
-		end
-		Tcounter_test_countdown <= 219; // should give 54 or 55 pulses (depending on when spareleft fires)
-		spareleftcounter<=0;
-	end
-end
-reg[1:0] Pulsecounter=0;
+// The trigger output (trigout[0]): high from each trigger for 10 more clocks. (Before v33, with noselftrig on, it sent
+// the 4 channels' self-trigger bits in turn instead, and a high spareleft made it send 54-55 test pulses for the clock
+// skew calibration: both were for the trigger board, which is no longer supported. trigout[3:1] are not driven.)
 reg[3:0] trig_ext_out=4'd0;
 always @(posedge clk_flash) begin
-	if (noselftrig) trigout[0]<=(Ttrig[Pulsecounter]);
-	else begin
-		if (Trigger) begin
-			trig_ext_out<=4'd10;//time to fire trig_ext_out for (max 15)
-			trigout[0]<=1'b1;
-		end
-		else if (trig_ext_out>4'd0) begin
-			trig_ext_out<=trig_ext_out-4'd1;
-			trigout[0]<=1'b1;
-		end
-		else trigout[0]<=1'b0;
+	if (Trigger) begin
+		trig_ext_out<=4'd10;//time to fire trig_ext_out for (max 15)
+		trigout[0]<=1'b1;
 	end
-	Pulsecounter<=Pulsecounter+1; // for iterating through the trigger bins
+	else if (trig_ext_out>4'd0) begin
+		trig_ext_out<=trig_ext_out-4'd1;
+		trigout[0]<=1'b1;
+	end
+	else trigout[0]<=1'b0;
 end
-assign spareright = spareleft; // pass the calibration signal along to the right
+assign spareright = 1'b0; // (it passed the trigger board's calibration signal, spareleft, on to the next board)
 
 reg startAcquisition;//ready to trigger?
 always @(posedge clk) begin
