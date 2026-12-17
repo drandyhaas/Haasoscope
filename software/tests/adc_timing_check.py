@@ -74,7 +74,7 @@ for u, reg in [(DEFAULT, 0xB6)] + rows:
     f = badfraction()
     rel = (u - DEFAULT + 8) % 16 - 8 # (relative to the default, -8/16 to +7/16 of a period)
     if u == DEFAULT and reg != 0xB6: rel = 0
-    print(f'  {rel * 0.5:+5.1f} ns ({rel:+d}/16)     0x{reg:02x}     ' + ('no event' if f is None else '  '.join(f'{x:6.1%}' for x in f)) + ('   (the default)' if reg == 0xB6 else ''), flush=True)
+    print(f'  {rel * 0.5:+5.1f} ns ({rel:+d}/16)     0x{reg:02x}     ' + ('no event' if f is None else '  '.join(f'{x:6.1%}' if x == 0 or x >= 0.001 else ' <0.1%' for x in f)) + ('   (the default)' if reg == 0xB6 else ''), flush=True)
     if reg != 0xB6: found[rel] = f
     else: fdefault = f
 
