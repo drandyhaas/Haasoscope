@@ -7,12 +7,12 @@ window depends on the round trip: the clock out to the ADC, the ADC's output del
 analysis can't sign that off (see serial1.sdc), so this measures it. The MAX19506 can delay its data outputs in steps
 of 1/16 of the sample period (register 0x03: DTIME, -3/16 to +3/16, and DLY_HALF_T, +8/16), 0.5 ns at 125 MHz. With
 the ADCs' test pattern on (a ramp), each setting is tried, and every step of the ramp that isn't the ramp's step counts
-as a bad sample. The settings with bad samples show where the data change, relative to the default setting (0xB6:
-DTIME -2/16), which is what the board normally runs with.
+as a bad sample. The settings with bad samples show where the data change, relative to the setting the library sets
+up (0xB8: DTIME 0; the ADCs' power-on default, 0xB6, is DTIME -2/16, 1.0 ns earlier).
 
-Passes if the default and the settings from 1.5 ns earlier to 1.0 ns later show no bad samples on any channel (the
-setting 1.0 ns earlier can't be made). Needs firmware 25+ (153). Only serial readout. Ends with the board set up by
-the library.
+Passes if the library's setting and those from 1.5 ns earlier to 1.5 ns later show no bad samples on any channel (the
+settings 2.0 ns earlier and later can't be made). Needs firmware 25+ (153). Only serial readout. Ends with the board
+set up by the library.
 """
 import os, sys, time, io, contextlib
 import numpy as np
@@ -64,22 +64,22 @@ def badfraction(): # per channel: the fraction of the ramp's steps that aren't i
 
 cmd(122, 0, 0); time.sleep(0.01) # all 8192 samples
 cmd(131, 6, 0x50); time.sleep(0.01) # test pattern on
-DEFAULT = -2 # the default setting, 0xB6, is DTIME -2/16
+DEFAULT, DEFREG = 0, 0xB8 # the library's setting (setupadcs): DTIME 0
 dtime = {-3: 0b111, -2: 0b110, -1: 0b101, 0: 0b000, 1: 0b001, 2: 0b010, 3: 0b011}
 rows = [(u, 0x80 | 0b111 << 3 | dtime[u]) for u in range(-3, 4)] # (DCLKTIME -3/16: allowed with every DTIME)
 rows += [(u + 8, 0x80 | 1 << 6 | 0b111 << 3 | dtime[u]) for u in range(-3, 4)] # DLY_HALF_T: +8/16
+assert (DEFAULT, DEFREG) in rows
 found = {}
-print('data delay vs default   reg 0x03   bad samples per channel')
-for u, reg in [(DEFAULT, 0xB6)] + rows:
+print('data delay vs setting   reg 0x03   bad samples per channel')
+for u, reg in rows:
     cmd(131, 3, reg); time.sleep(0.02)
     f = badfraction()
-    rel = (u - DEFAULT + 8) % 16 - 8 # (relative to the default, -8/16 to +7/16 of a period)
-    if u == DEFAULT and reg != 0xB6: rel = 0
-    print(f'  {rel * 0.5:+5.1f} ns ({rel:+d}/16)     0x{reg:02x}     ' + ('no event' if f is None else '  '.join(f'{x:6.1%}' if x == 0 or x >= 0.001 else ' <0.1%' for x in f)) + ('   (the default)' if reg == 0xB6 else ''), flush=True)
-    if reg != 0xB6: found[rel] = f
-    else: fdefault = f
+    rel = (u - DEFAULT + 8) % 16 - 8 # (relative to the library's setting, -8/16 to +7/16 of a period)
+    print(f'  {rel * 0.5:+5.1f} ns ({rel:+d}/16)     0x{reg:02x}     ' + ('no event' if f is None else '  '.join(f'{x:6.1%}' if x == 0 or x >= 0.001 else ' <0.1%' for x in f)) + ('   (the library\'s setting)' if reg == DEFREG else ''), flush=True)
+    found[rel] = f
+fdefault = found[0]
 
-cmd(131, 3, 0xB6); time.sleep(0.01) # back to the default
+cmd(131, 3, DEFREG); time.sleep(0.01) # back to the library's setting
 cmd(131, 6, 0x10); time.sleep(0.01) # test pattern off
 ser.close()
 
@@ -92,7 +92,8 @@ clean = lambda f: f is not None and f.max() == 0
 bad = sorted(r for r, f in found.items() if f is not None and f.max() > 0)
 unmeasured = sorted(r for r, f in found.items() if f is None)
 if unmeasured: print('no events (not measured) with the data delayed by', ', '.join(f'{r * 0.5:+.1f} ns' for r in unmeasured))
-print('bad samples with the data delayed by', ', '.join(f'{r * 0.5:+.1f} ns' for r in bad) if bad else 'no setting', '(untested: -1.0 and +3.0 ns)')
+untested = [r for r in range(-8, 8) if r not in found]
+print('bad samples with the data delayed by', ', '.join(f'{r * 0.5:+.1f} ns' for r in bad) if bad else 'no setting', '(untested: ' + ' and '.join(f'{r * 0.5:+.1f} ns' for r in untested) + ')')
 # Delaying the data by X makes the sample point land where they change: they normally settle X before it (setup).
 # Advancing them by X lands it on the next change: that starts X after the sample point (hold).
 late = min([r for r in bad if r > 0], default=None); early = max([r for r in bad if r < 0], default=None)
@@ -105,9 +106,9 @@ if early is not None:
     hi = min([r for r in okrel if r > early], default=0)
     print(f'hold margin: they start to change {-hi * 0.5:.1f}-{-early * 0.5:.1f} ns after it')
 else: print(f'hold margin: they start to change more than {-min(okrel, default=0) * 0.5:.1f} ns after it')
-check(clean(fdefault), 'no bad samples at the default setting')
-near = [found.get(r) for r in (-3, -1, 0, 1, 2)]
-check(all(clean(f) for f in near), 'none from 1.5 ns earlier to 1.0 ns later' + (' (some not measured: no events)' if any(f is None for f in near) else ''))
+check(clean(fdefault), "no bad samples at the library's setting")
+near = [found.get(r) for r in (-3, -2, -1, 1, 2, 3)]
+check(all(clean(f) for f in near), 'none from 1.5 ns earlier to 1.5 ns later' + (' (some not measured: no events)' if any(f is None for f in near) else ''))
 
 libinit()
 ser = Serial(port, 1500000, timeout=0.5, stopbits=2); cmd(136, 2, 0x20, 0x13, 0xff, 0, 200); time.sleep(0.05); ser.close() # the ADCs off (as the library's cleanup leaves them)

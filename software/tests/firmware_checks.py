@@ -70,7 +70,7 @@ if v is None: print('the board does not answer'); sys.exit(1)
 print('firmware version', v)
 # The ADCs on (their shutdown lines are on the first port expander's port B) and set up, as the library's init does
 for c in ([136, 2, 0x20, 0x01, 0x00, 0, 200], [136, 2, 0x20, 0x13, 0x0f, 0, 200], # port B outputs, ADCs on, DC coupling
-          [131, 10, 90], [131, 8, 0], [131, 6, 16], [131, 4, 27], [131, 5, 27], [131, 1, 0]): # ADC reset and setup (as tellSPIsetup)
+          [131, 10, 90], [131, 8, 0], [131, 6, 16], [131, 4, 27], [131, 5, 27], [131, 1, 0], [131, 3, 0xb8]): # ADC reset and setup (as setupadcs)
     cmd(*c); time.sleep(0.01)
 drain()
 

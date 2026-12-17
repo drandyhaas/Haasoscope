@@ -460,6 +460,7 @@ class Haasoscope():
         if what==31: myb=bytearray.fromhex('01 06') #multiplexed, with chB first
         if what==32: myb=bytearray.fromhex('01 00') # not multiplexed output        
         if what==40: myb=bytearray.fromhex('0a 5a') # software reset: all registers back to their power-on defaults
+        if what==50: myb=bytearray.fromhex('03 b8') # data timing: DTIME 0 (the power-on default, 0xb6, is -2/16 of a period)
         self.ser.write(bytearray([myb[0]])) #write it!
         self.ser.write(bytearray([myb[1]])) #write it!
         print("tell SPI setup: 131 ",myb[0],myb[1])
@@ -525,6 +526,10 @@ class Haasoscope():
         self.tellSPIsetup(23) #21:50 #23:150 #25:300 Ohm termination ChB
         #self.tellSPIsetup(30) # multiplexed output
         self.tellSPIsetup(32) # non-multiplexed output (less noise)
+        # The data 1/16 of a period (1.0 ns at 125 MHz) later than the ADCs' power-on default, in the middle of the
+        # window where the FPGA samples them right: at the default it samples only 1-1.5 ns from where they start to
+        # change, with about 4 ns to spare on the other side (measured with tests/adc_timing_check.py, firmware 34).
+        self.tellSPIsetup(50)
 
     def resetchips(self):
         # Put the settings of the board's own chips back to their power-on state, before setting them up. Unlike the

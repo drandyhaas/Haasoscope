@@ -63,6 +63,13 @@ wr = d.ser.written # (the library writes a command and its argument separately)
 ds = [wr[i + 1][0] for i in range(len(wr) - 1) if wr[i] == bytes([124])]
 check(d.downsample == 3 and ds[-1:] == [3], f'downsample {d.downsample} afterwards, last 124 sent {ds[-1:]} (expect 3, [3])')
 
+print('adc setup:')
+d = scope()
+with contextlib.redirect_stdout(io.StringIO()): d.resetchips(); d.setupadcs()
+s = d.ser.sent()
+check(bytes([131, 3, 0xb8]) in s and s.find(bytes([131, 3, 0xb8])) > s.find(bytes([131, 10, 0x5a])) >= 0,
+      "the ADCs' data timing set to 0xb8 (DTIME 0), after their reset")
+
 print('period:')
 d = scope(); d.downsample = 2; d.sincresample = 0
 base = d.sampleperiod_us(0)
