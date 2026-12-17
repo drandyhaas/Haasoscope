@@ -40,6 +40,7 @@ class FakeSer:
     def read(self, n):
         r = bytes(self.buf[:n]); del self.buf[:n]; return r
     def reset_input_buffer(self): self.buf.clear()
+    def close(self): pass
     def sent(self): return b''.join(self.written)
 
 nfail = 0
@@ -199,6 +200,27 @@ with contextlib.redirect_stdout(io.StringIO()): d.fastusbtoslow()
 L.useftd2xx = fastftd
 check(h.calls == [('mode', 0), 'close'] and d.usbser == [] and not d.dofastusb and not d.dousbparallel and d.usbport == ['COM9'],
       f'fast to slow: the hat reset and closed {h.calls}, slow on {d.usbport}')
+class FakeSlowPort:
+    def __init__(self): self.calls = []
+    def close(self): self.calls.append('close')
+fastftd = L.useftd2xx; L.useftd2xx = True
+d = scope(); d.serport = 'COM6'; h = FakeFtd(); d.usbser = [h]; d.usbsern = [0]
+with contextlib.redirect_stdout(io.StringIO()): d.cleanup()
+check(h.calls == [('mode', 0), 'close'], f"cleanup: a fast USB2 hat back to its EEPROM's mode, then closed {h.calls} (left in sync FIFO, slow USB2 gets each byte 2-5 times)")
+d = scope(); d.serport = 'COM6'; s = FakeSlowPort(); d.usbser = [s]
+with contextlib.redirect_stdout(io.StringIO()): d.cleanup()
+check(s.calls == ['close'], f'cleanup: a slow USB2 serial port just closed {s.calls}')
+class FakeFtdModule: # the ftd2xx module, with a HaasoscopePro, the hat on COM9, and another hat
+    def __init__(self): self.devs = [(b'FT9OSK9J_v1.10', b'HaasoscopePro USB2'), (b'FTHAT1234', b'Haasoscope USB2'), (b'FTOTHER99', b'Haasoscope USB2')]; self.opened = []; self.handles = []
+    def createDeviceInfoList(self): return len(self.devs)
+    def getDeviceInfoDetail(self, i): return {'serial': self.devs[i][0], 'description': self.devs[i][1]}
+    def open(self, i): self.opened.append(self.devs[i][0].decode()); h = FakeFtd(); self.handles.append(h); return h
+fm = FakeFtdModule(); realftd = getattr(L, 'ftd', None); L.ftd = fm
+d = scope()
+with contextlib.redirect_stdout(io.StringIO()): d.hatsnormalmode(['COM9'])
+L.ftd = realftd; L.useftd2xx = fastftd
+check(fm.opened == ['FTHAT1234'] and fm.handles[0].calls == [('mode', 0), 'close'],
+      f"before slow USB2: only the hat behind COM9 reset {fm.opened} {[h.calls for h in fm.handles]} (not the HaasoscopePro, nor another hat)")
 check(L.ishaasoscopehat(b'Haasoscope USB2') and not L.ishaasoscopehat('HaasoscopePro USB2') and not L.ishaasoscopehat('Single RS232-HS'),
       'a hat by its description, not a HaasoscopePro')
 check(L.ftdidescription({'': '', 'A': 'x', 'FT9OSK9J_v1.10': 'p'}, 'FT9OSK9J_V1') == 'p' and L.ftdidescription({'': '', 'A': 'x'}, 'AB12') == '',

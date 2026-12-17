@@ -72,6 +72,15 @@ def ftdreadee(dev, offset): # an EEPROM word of an open ftd2xx device (the ftd2x
     call_ft(_ft.FT_ReadEE, dev.handle, _ft.DWORD(offset), ctypes.byref(value))
     return value.value
 
+def hatnormalmode(dev): # an open fast USB2 hat (ftd2xx or pyftdi) back to the mode its EEPROM sets, before it's closed
+    # Left in sync 245 FIFO mode, the FT232H takes a byte on every 60 MHz clock while WR# is low, and slow USB2 (its serial
+    # port, which doesn't set the mode) then gets each byte 2-5 times: the firmware's slow writer holds WR# low for
+    # several clocks. The extra bytes also fill the hat, so the board stalls writing and misses commands.
+    try:
+        if useftd2xx: dev.setBitMode(0xff, 0x00)
+        elif useftdi: dev.set_bitmode(0xff, Ftdi.BitMode.RESET)
+    except Exception as e: print("resetting a fast USB2 hat:",e)
+
 def ishaasoscopehat(description): # a Haasoscope USB2 hat's FT232H, by the description in its EEPROM
     if isinstance(description, bytes): description = description.decode(errors="replace")
     return "Haasoscope" in description and "HaasoscopePro" not in description # (a HaasoscopePro's says "HaasoscopePro USB2")
@@ -2327,7 +2336,9 @@ class Haasoscope():
             if self.serport!="" and hasattr(self,'ser'):
                 self.shutdownadcs()
                 if not self.domt:
-                    for p in self.usbser: p.close()
+                    for p in self.usbser:
+                        if self.usbsern: hatnormalmode(p) # (fast USB2 handles; slow USB2's are serial ports)
+                        p.close()
                 self.ser.close()
         except SerialException:
             print("failed to talk to board when cleaning up!")
@@ -2427,10 +2438,7 @@ class Haasoscope():
 
     def fastusbtoslow(self): # stop using fast USB2 (the hats' handles in sync FIFO mode), so slow USB2 can have their serial ports
         for p in self.usbser:
-            try:
-                if useftd2xx: p.setBitMode(0xff, 0x00) # (back to the mode its EEPROM sets)
-                elif useftdi: p.set_bitmode(0xff, Ftdi.BitMode.RESET)
-            except Exception as e: print("resetting a fast USB2 hat:",e)
+            hatnormalmode(p)
             try: p.close()
             except Exception as e: print("closing a fast USB2 hat:",e)
         self.usbser=[]; self.usbsern=[]; self.usbsermap=[]
@@ -2463,12 +2471,27 @@ class Haasoscope():
         print("no CH340 serial port answered like a Haasoscope board; trying",ports[0])
         return ports[0]
 
+    def hatsnormalmode(self, ports): # (ftd2xx) the USB2 hats behind these serial ports back to the mode their EEPROM sets
+        # (see hatnormalmode). Only Haasoscope hats, matched by serial number; a hat that won't open is left as it is.
+        serials = [p.serial_number for p in serial.tools.list_ports.comports() if p.device in ports and p.serial_number]
+        try:
+            for i in range(ftd.createDeviceInfoList()):
+                info = ftd.getDeviceInfoDetail(i)
+                if not ishaasoscopehat(info["description"]): continue
+                sn = info["serial"].decode(errors="replace")
+                if not any(ftdidescription({sn: "hat"}, s) for s in serials): continue
+                try: dev = ftd.open(i)
+                except DeviceError: continue # (open in another program)
+                hatnormalmode(dev); dev.close()
+        except Exception as e: print("can't reset the USB2 hats' mode:",e)
+
     def openusbports(self): # open the (non-fastusb) USB2 serial ports listed in self.usbport; returns whether any opened
         # macOS's FTDI VCP driver rejects custom baud rates above the FT232H's real
         # 12Mbaud UART ceiling (IOSSIOSPEED -> EINVAL); Windows/Linux tolerate the 32M request.
         # A port that won't open is skipped: autodetect takes any FT232H, which can be some other device that another
         # program has open. Events are then read over serial (or over the USB2 ports that did open).
         usbbrate = 12*1000000 if memac else 8*4000000
+        if enable_fastusb and useftd2xx: self.hatsnormalmode(self.usbport) # (an earlier session may have left one in sync FIFO)
         for p in self.usbport:
             try:
                 self.usbser.append(Serial(p,usbbrate,timeout=self.sertimeout))
@@ -2493,6 +2516,7 @@ def receiver(name, conn, padding,num_samples,xydata_shape,xydata_array,xydatalog
         #print("   received message:", msg)
         if msg == "END":
             if usb!=None:
+                hatnormalmode(usb)
                 usb.close()
             break
 
