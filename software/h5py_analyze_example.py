@@ -3,9 +3,12 @@ import time
 import matplotlib.pyplot as plt
 
 f=h5py.File('Haasoscope_out_20210930-135106.h5',"r") # can get from https://www.dropbox.com/s/uzmqxn81o9c74e2/Haasoscope_out_20210930-135106.h5?dl=1
-nevents=len(f.keys()) #number of events stored
-print(nevents,"events")
-events=list(f.items())
+# Each event is a dataset named by its number; with the logic analyzer on, "N_logic" holds event N's raw logic bytes
+# (one row per board, one byte per sample: bit l is logic input l)
+events=[e for e in f.items() if e[0].isdigit()]
+logic={int(name.split('_')[0]):ds for name,ds in f.items() if name.endswith('_logic')}
+nevents=len(events) #number of events stored
+print(nevents,"events", "(with logic analyzer data)" if logic else "")
 def mysort(val): return int(val[0])
 events.sort(key=mysort)
 
@@ -35,6 +38,7 @@ for evtindex in range(0,nevents):
         if evtindex == 1:
             if chan == 0: plt.plot(xdata, ydata, label="chan 0")
             if chan == 1: plt.plot(xdata, ydata, label="chan 1")
+    if evtnum in logic: print(evtindex,"event",evtnum,"logic bytes of board 0:",logic[evtnum][0][:16],"...")
 
 f.close()
 totaltime = time.time() - starttime

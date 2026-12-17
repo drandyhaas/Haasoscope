@@ -21,7 +21,10 @@ def ask(*cmd, nbytes=1):
     ser.reset_input_buffer(); send(*cmd); return ser.read(nbytes)
 
 send(100); time.sleep(0.05) # (completes anything a previous program left half-sent)
-send(0, 20 + n - 1); time.sleep(0.05) # board IDs (0 for this board, 1 for the next, ...), and which board is the last one
+# board IDs (0 for this board, 1 for the next, ...), and which board is the last one (0 and 20+ only go up to 10 boards)
+if n > 10: send(50, 0, 52, n - 1)
+else: send(0, 20 + n - 1)
+time.sleep(0.05)
 ser.reset_input_buffer()
 
 def makeactive(): send(53, b) # (firmware 17+; older firmware: 30+board)
@@ -73,9 +76,10 @@ if r:
 else: print(f'board {b}: no switch data')
 
 send(101); time.sleep(0.05) # rolling trigger, so there is an event even with no signal
-ser.reset_input_buffer(); send(100); time.sleep(0.3); send(10 + b)
+ser.reset_input_buffer(); send(100); time.sleep(0.3); send(51, b) # (firmware 17+; older firmware: 10+board)
 r = ser.read(4 * nsamples)
 if len(r) == 4 * nsamples:
     for c in range(4): print(f'board {b}: event ch{c}:', list(r[c * nsamples:(c + 1) * nsamples]))
 else: print(f'board {b}: event: got {len(r)} of {4 * nsamples} bytes')
+send(136, 2, 0x20, 0x13, 0xff, 0, 200); time.sleep(0.05) # the ADCs off again, on all boards (as the GUI leaves them)
 ser.close()

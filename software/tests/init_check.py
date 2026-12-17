@@ -120,5 +120,6 @@ for skipfirst in (False, True):
     check(len(leds) >= 2, 'afterwards the LEDs update: ' + ' '.join(f'{x:08b}' for x in sorted(leds)))
     check(all(x == (0, 0) for x in iocon), f'afterwards IOCON (and 0x05) of expanders 0x20, 0x21: {iocon}')
 
+opn(); cmd(136, 2, 0x20, 0x13, 0xff, 0, 200); time.sleep(0.05); ser.close() # the ADCs off (as the library's cleanup leaves them)
 print('all checks OK' if nfail == 0 else f'{nfail} checks FAILED')
 sys.exit(1 if nfail else 0)

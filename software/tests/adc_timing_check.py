@@ -1,0 +1,114 @@
+"""Measure the timing margin of the ADC data capture in the FPGA.
+
+usage: python adc_timing_check.py PORT [nevents]
+
+The FPGA samples each ADC's data on the same clock it sends to the ADC, so whether it samples them in their valid
+window depends on the round trip: the clock out to the ADC, the ADC's output delay, the data back in. Static timing
+analysis can't sign that off (see serial1.sdc), so this measures it. The MAX19506 can delay its data outputs in steps
+of 1/16 of the sample period (register 0x03: DTIME, -3/16 to +3/16, and DLY_HALF_T, +8/16), 0.5 ns at 125 MHz. With
+the ADCs' test pattern on (a ramp), each setting is tried, and every step of the ramp that isn't the ramp's step counts
+as a bad sample. The settings with bad samples show where the data change, relative to the default setting (0xB6:
+DTIME -2/16), which is what the board normally runs with.
+
+Passes if the default and the settings from 1.5 ns earlier to 1.0 ns later show no bad samples on any channel (the
+setting 1.0 ns earlier can't be made). Needs firmware 25+ (153). Only serial readout. Ends with the board set up by
+the library.
+"""
+import os, sys, time, io, contextlib
+import numpy as np
+from serial import Serial
+port = sys.argv[1]; nev = int(sys.argv[2]) if len(sys.argv) > 2 else 3
+sw = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, sw); os.chdir(sw)
+import libs.HaasoscopeLibQt as L
+
+def libinit():
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        d = L.Haasoscope(); d.serport = port; d.usbport = []
+        d.openusbports = lambda: False # (no USB2)
+        ok = d.setup_connections() and d.init()
+        d.ser.close() # (not d.cleanup(), which would shut the ADCs down)
+    return ok
+
+if not libinit(): print('the library init failed'); sys.exit(1)
+ser = Serial(port, 1500000, timeout=0.5, stopbits=2)
+def cmd(*b): ser.write(bytes(b))
+def readall():
+    r = b''
+    while True:
+        c = ser.read(65536)
+        if not c: return r
+        r += c
+def event():
+    ser.reset_input_buffer(); cmd(100); time.sleep(0.3)
+    for i in range(5):
+        cmd(153, 0); r = readall()
+        if len(r) > 2 and sum(r[:-2]) & 0xffff == r[-2] | r[-1] << 8: return r[:-2]
+    return b''
+ser.reset_input_buffer(); cmd(147); v = ser.read(1)
+if not v or v[0] < 25: print('needs firmware 25+, the board has', v[0] if v else 'nothing'); sys.exit(1)
+print('firmware version', v[0])
+
+def badfraction(): # per channel: the fraction of the ramp's steps that aren't its step (or its wrap)
+    bad = np.zeros(4); tot = np.zeros(4)
+    for e in range(nev):
+        r = event(); n = len(r) // 4
+        if n < 300: continue
+        for c in range(4):
+            x = np.frombuffer(r[c * n + 1:(c + 1) * n], dtype=np.uint8).astype(int); s = np.diff(x)
+            rises = s[s > -64]; v, k = np.unique(rises, return_counts=True); step = v[np.argmax(k)]
+            bad[c] += np.sum((s != step) & (s != step - 256)); tot[c] += len(s)
+    return None if tot.min() == 0 else bad / tot
+
+cmd(122, 0, 0); time.sleep(0.01) # all 8192 samples
+cmd(131, 6, 0x50); time.sleep(0.01) # test pattern on
+DEFAULT = -2 # the default setting, 0xB6, is DTIME -2/16
+dtime = {-3: 0b111, -2: 0b110, -1: 0b101, 0: 0b000, 1: 0b001, 2: 0b010, 3: 0b011}
+rows = [(u, 0x80 | 0b111 << 3 | dtime[u]) for u in range(-3, 4)] # (DCLKTIME -3/16: allowed with every DTIME)
+rows += [(u + 8, 0x80 | 1 << 6 | 0b111 << 3 | dtime[u]) for u in range(-3, 4)] # DLY_HALF_T: +8/16
+found = {}
+print('data delay vs default   reg 0x03   bad samples per channel')
+for u, reg in [(DEFAULT, 0xB6)] + rows:
+    cmd(131, 3, reg); time.sleep(0.02)
+    f = badfraction()
+    rel = (u - DEFAULT + 8) % 16 - 8 # (relative to the default, -8/16 to +7/16 of a period)
+    if u == DEFAULT and reg != 0xB6: rel = 0
+    print(f'  {rel * 0.5:+5.1f} ns ({rel:+d}/16)     0x{reg:02x}     ' + ('no event' if f is None else '  '.join(f'{x:6.1%}' for x in f)) + ('   (the default)' if reg == 0xB6 else ''), flush=True)
+    if reg != 0xB6: found[rel] = f
+    else: fdefault = f
+
+cmd(131, 3, 0xB6); time.sleep(0.01) # back to the default
+cmd(131, 6, 0x10); time.sleep(0.01) # test pattern off
+ser.close()
+
+nfail = 0
+def check(ok, text):
+    global nfail
+    nfail += not ok
+    print(('  OK    ' if ok else '  FAIL  ') + text, flush=True)
+clean = lambda f: f is not None and f.max() == 0
+bad = sorted(r for r, f in found.items() if f is not None and f.max() > 0)
+unmeasured = sorted(r for r, f in found.items() if f is None)
+if unmeasured: print('no events (not measured) with the data delayed by', ', '.join(f'{r * 0.5:+.1f} ns' for r in unmeasured))
+print('bad samples with the data delayed by', ', '.join(f'{r * 0.5:+.1f} ns' for r in bad) if bad else 'no setting', '(untested: -1.0 and +3.0 ns)')
+# Delaying the data by X makes the sample point land where they change: they normally settle X before it (setup).
+# Advancing them by X lands it on the next change: that starts X after the sample point (hold).
+late = min([r for r in bad if r > 0], default=None); early = max([r for r in bad if r < 0], default=None)
+okrel = [r for r, f in found.items() if clean(f)]
+if late is not None:
+    lo = max([r for r in okrel if r < late], default=0)
+    print(f'setup margin: the data settle {lo * 0.5:.1f}-{late * 0.5:.1f} ns before the sample point')
+else: print(f'setup margin: the data settle more than {max(okrel, default=0) * 0.5:.1f} ns before the sample point')
+if early is not None:
+    hi = min([r for r in okrel if r > early], default=0)
+    print(f'hold margin: they start to change {-hi * 0.5:.1f}-{-early * 0.5:.1f} ns after it')
+else: print(f'hold margin: they start to change more than {-min(okrel, default=0) * 0.5:.1f} ns after it')
+check(clean(fdefault), 'no bad samples at the default setting')
+near = [found.get(r) for r in (-3, -1, 0, 1, 2)]
+check(all(clean(f) for f in near), 'none from 1.5 ns earlier to 1.0 ns later' + (' (some not measured: no events)' if any(f is None for f in near) else ''))
+
+libinit()
+ser = Serial(port, 1500000, timeout=0.5, stopbits=2); cmd(136, 2, 0x20, 0x13, 0xff, 0, 200); time.sleep(0.05); ser.close() # the ADCs off (as the library's cleanup leaves them)
+print('all checks OK' if nfail == 0 else f'{nfail} checks FAILED')
+sys.exit(1 if nfail else 0)

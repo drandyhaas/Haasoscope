@@ -204,11 +204,11 @@ always @(posedge clk_flash) begin
 	ext_trig_in_delay_bits <= {ext_trig_in_delay_bits[30:0], ext_trig_in};
 end
 
-reg[31:0] thecounter; // counter for the rolling trigger
+reg[24:0] thecounter=0; // counter for the rolling trigger (it stops at 25000000: 0.2 s)
 reg[2:0] nselftrigstemp[4]; // number of self trig channels fired, other than this one (0-4: with 150, all 4 channels can count)
 reg[7:0] selftrigtemphold[4]; // will keep track of which channel have fired
 always @(posedge clk_flash) begin
-	if (Trigger) thecounter<=0; else thecounter<=thecounter+1;
+	if (Trigger) thecounter<=0; else if (thecounter<25000000) thecounter<=thecounter+1;
 	i=0;
 	while (i<4) begin
 		if (selftrigtemp[i]) selftrigtemphold[i]<=selftrigtempholdtime; // trigger has fired
@@ -264,8 +264,12 @@ reg[3:0] Tcounter[4]; // counters for the output trigger bits (to hold them high
 reg[7:0] Tcounter_test_countdown; // use for sending 50 test triggers
 output reg[7:0] delaycounter;
 reg[7:0] spareleftcounter;
+// spareleft (the trigger board's calibration signal) is asynchronous and drives several registers below: synchronize
+// it first, so they all see the same value (it then waits 205 clocks anyway)
+reg[1:0] spareleft_s=0;
+always @(posedge clk_flash) spareleft_s <= {spareleft_s[0], spareleft};
 always @(posedge clk_flash) begin
-	if (spareleft) begin
+	if (spareleft_s[1]) begin
 		if (spareleftcounter<205) begin
 			spareleftcounter<=spareleftcounter+1; // delays for 205 ticks, to wait for trigger board to be ready for counting (it was waiting for all normal triggers from all boards to cease)
 			Ttrig[0]<=0; Ttrig[1]<=0; Ttrig[2]<=0; Ttrig[3]<=0; // no pulses yet

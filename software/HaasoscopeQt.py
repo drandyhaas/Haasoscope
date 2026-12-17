@@ -4,7 +4,7 @@ pyqtgraph widget with UI template created with Qt Designer
 """
 
 import numpy as np
-import sys, time, traceback
+import sys, time, traceback, os
 from contextlib import contextmanager
 from serial import SerialException
 import PyQt5.QtCore # (first: pyqtgraph then uses PyQt5, which this needs, even if PyQt6 is installed too)
@@ -19,8 +19,10 @@ def signalsblocked(*widgets): # set widgets to show a state without their handle
     finally:
         for w, o in zip(widgets, old): w.blockSignals(o)
 
+here = os.path.dirname(os.path.abspath(__file__)) # (the .ui files are next to this file, wherever it is run from)
+
 # Define fft window class from template
-FFTWindowTemplate, FFTTemplateBaseClass = loadUiType("HaasoscopeFFT.ui")
+FFTWindowTemplate, FFTTemplateBaseClass = loadUiType(os.path.join(here,"HaasoscopeFFT.ui"))
 class FFTWindow(FFTTemplateBaseClass):
     def __init__(self):
         FFTTemplateBaseClass.__init__(self)
@@ -38,7 +40,7 @@ class FFTWindow(FFTTemplateBaseClass):
         self.fftyrange = 1
 
 # Define persist window class from template
-PersistWindowTemplate, PersistTemplateBaseClass = loadUiType("HaasoscopePersist.ui")
+PersistWindowTemplate, PersistTemplateBaseClass = loadUiType(os.path.join(here,"HaasoscopePersist.ui"))
 class PersistWindow(PersistTemplateBaseClass):
     def __init__(self):
         PersistTemplateBaseClass.__init__(self)
@@ -50,7 +52,7 @@ class PersistWindow(PersistTemplateBaseClass):
         self.ui.plot.setBackground('w')
 
 # Define main window class from template
-WindowTemplate, TemplateBaseClass = loadUiType("Haasoscope.ui")
+WindowTemplate, TemplateBaseClass = loadUiType(os.path.join(here,"Haasoscope.ui"))
 class MainWindow(TemplateBaseClass):
     def __init__(self):
         TemplateBaseClass.__init__(self)
@@ -291,16 +293,12 @@ class MainWindow(TemplateBaseClass):
         if event.key()==QtCore.Qt.Key_Down: self.downpos()
         if event.key()==QtCore.Qt.Key_Left: self.timefast()
         if event.key()==QtCore.Qt.Key_Right: self.timeslow()
-        modifiers = QtWidgets.QApplication.keyboardModifiers()
-        if event.key()==QtCore.Qt.Key_I:
-            if not modifiers == QtCore.Qt.ShiftModifier:
-                theboard = HaasoscopeLibQt.num_board - 1 - int(d.selectedchannel / HaasoscopeLibQt.num_chan_per_board)
-                d.increment_clk_phase(theboard)
-            else:
-                if trigboardport!="": trigboard.increment_trig_board_clock_phase()
         if event.key()==QtCore.Qt.Key_1 and trigboardport!="": trigboard.set_prescale(0.1)
         if event.key()==QtCore.Qt.Key_2 and trigboardport!="": trigboard.set_prescale(0.2)
-        if event.key()==QtCore.Qt.Key_C: d.toggle_checkfastusbwriting()
+        # (I stepped the selected board's clock phase, shift+I the trigger board's, and C toggled the fast USB2
+        # cross-check, which stopped acquisition without -fastusb: removed, so a stray key press can't do that.
+        # d.increment_clk_phase, trigboard.increment_trig_board_clock_phase and d.toggle_checkfastusbwriting
+        # remain for scripts.)
 
     def actionRead_from_file(self):
         d.readcalib()
@@ -384,6 +382,12 @@ class MainWindow(TemplateBaseClass):
                 self.lines[li].setSymbol(None)
                 
     def resamp(self):
+        if d.domt and self.ui.resampBox.value()>0:
+            # (the -mt receiver processes write straight into the shared xydata, without resampling, and making a new
+            # xydata here would leave them writing into the old one)
+            print("sinc resampling doesn't work with -mt")
+            with signalsblocked(self.ui.resampBox): self.ui.resampBox.setValue(0)
+            return
         d.sincresample = self.ui.resampBox.value()
         if d.sincresample>0: d.xydata=np.empty([HaasoscopeLibQt.num_chan_per_board*HaasoscopeLibQt.num_board,2,d.sincresample*(d.num_samples-1)],dtype=float)
         else: d.xydata=np.empty([HaasoscopeLibQt.num_chan_per_board*HaasoscopeLibQt.num_board,2,1*(d.num_samples-1)],dtype=float)
@@ -485,6 +489,7 @@ class MainWindow(TemplateBaseClass):
             # delete all previous labels
             for label in self.decodelabels:
                 self.ui.plot.removeItem(label)
+            self.decodelabels = []
 
     def fft(self):
         if self.ui.fftCheck.checkState() == QtCore.Qt.Checked:
@@ -518,11 +523,18 @@ class MainWindow(TemplateBaseClass):
             d.dodrawing=False
             print("drawing now",d.dodrawing)
 
+    neventsinfile = 0 # events saved to the record file open now
+    lastflush = 0. # when the record file was last flushed
     def record(self):
         if not self.savetofile: # start recording
-            fname="Haasoscope_out_" + time.strftime("%Y%m%d-%H%M%S") + (".h5" if self.doh5 else ".csv")
+            # A name that isn't taken (two files within a second got the same name, and the second replaced the
+            # first), opened so that an existing file is never overwritten
+            stem="Haasoscope_out_" + time.strftime("%Y%m%d-%H%M%S")
+            ext=".h5" if self.doh5 else ".csv"
+            fname=stem+ext; n=1
+            while os.path.exists(fname): fname=stem+"_"+str(n)+ext; n+=1
             try:
-                self.outf = h5py.File(fname,"w") if self.doh5 else open(fname,"wt")
+                self.outf = h5py.File(fname,"w-") if self.doh5 else open(fname,"xt")
             except Exception as e:
                 # don't flip savetofile until the file is actually open, or later
                 # outf.close()/writes hit an undefined/half-open self.outf
@@ -530,6 +542,8 @@ class MainWindow(TemplateBaseClass):
                 self.ui.statusBar.showMessage("could not open record file: "+fname)
                 return
             self.savetofile = True
+            self.neventsinfile = 0
+            self.lastflush = time.time()
             self.savedx = None # a new file starts with the times
             self.ui.statusBar.showMessage("now recording to file: "+fname)
             self.ui.actionRecord.setText("Stop recording")
@@ -699,9 +713,22 @@ class MainWindow(TemplateBaseClass):
         finally:
             self._busy = False
 
+    lastgoodevent = None # when the last event came in
     def _updateplot(self):
         self.mainloop()
-        if d.timedout: return # don't draw old junk if there was a timeout getting data (as often the case with no rolling trigger)
+        now = time.time()
+        if self.lastgoodevent is None: self.lastgoodevent = now
+        if d.timedout: # don't draw old junk if there was a timeout getting data (as often the case with no rolling trigger)
+            waited = now-self.lastgoodevent
+            if waited>2:
+                if d.rollingtrigger: # (the rolling trigger triggers 5 times a second: the board isn't answering)
+                    msg = "No event from the board for %d s: check the connection and the board's power"%waited
+                    self.ui.statusBar.showMessage(msg)
+                else: msg = "Waiting for a trigger (%d s)"%waited
+                self.ui.plot.setTitle(msg)
+            return
+        if now-self.lastgoodevent>2 and d.rollingtrigger: self.ui.statusBar.clearMessage()
+        self.lastgoodevent = now
         if self.savetofile: self.dosavetofile()
         if not self.ui.drawingCheck.checkState() == QtCore.Qt.Checked: return
         for li in range(self.nlines):
@@ -751,6 +778,7 @@ class MainWindow(TemplateBaseClass):
             # delete all previous labels
             for label in self.decodelabels:
                 self.ui.plot.removeItem(label)
+            self.decodelabels = [] # (they were kept, so every frame removed every label ever made again)
             if d.downsample>=0:
                 resulttext,resultstart,resultend = d.decode()
                 #print(resulttext,resultstart, d.min_x, d.max_x, d.xscale, d.xscaling)
@@ -779,11 +807,7 @@ class MainWindow(TemplateBaseClass):
         # processing events in here, with _busy set, made the once-a-second drawtext timer return without doing anything)
 
     def sampleperiod(self,chan): # the time between the samples saved for a channel, in ns
-        period = 1000.0*pow(2,max(d.downsample,0))/d.clkrate # (a negative downsample only zooms the display: the board samples at full speed)
-        if d.dooversample[chan]==1: period/=2. # two ADCs interleaved
-        elif d.dooversample[chan]==9: period/=4. # four ADCs interleaved
-        if d.sincresample>0: period/=d.sincresample
-        return period
+        return 1000.0*d.sampleperiod_us(chan)
 
     savedx=None # the times (x data) last saved to the h5 file
     def dosavetofile(self):
@@ -814,12 +838,20 @@ class MainWindow(TemplateBaseClass):
                     self.outf.write(str(d.num_samples)+",") # next column is the number of samples
                     d.xydata[c][1].tofile(self.outf,",",format="%.3f") # save y data (1) from fast adc channel c
                     self.outf.write("\n") # newline
-            if d.dologicanalyzer:
+            if d.dologicanalyzer: # the 8 logic analyzer bits of each board's samples, as numbers 0-255
                 for b in range(HaasoscopeLibQt.num_board):
+                    self.outf.write(str(self.nevents)+","+time_s+",") # the same first columns as the channels' lines,
+                    self.outf.write(str(-1-b)+",") # with channel -1-board (-1 for board 0, -2 for board 1, ...)
+                    self.outf.write(str(self.vline*d.xscaling)+",")
+                    self.outf.write(str(1000.0*pow(2,max(d.downsample,0))/d.clkrate)+",") # (the board's own sample period, in ns)
+                    self.outf.write(str(d.num_samples)+",")
                     d.xydatalogicraw[b].tofile(self.outf,",")
                     self.outf.write("\n")  # newline
-        # should also write out the 8 digital bits per board (if logic analyzer on)
-        # stored in d.xydatalogicraw[board]
+        self.neventsinfile += 1
+        if time.time()-self.lastflush>1.0: # so what's recorded so far is readable even if the program dies
+            self.lastflush = time.time()
+            try: self.outf.flush()
+            except Exception: traceback.print_exc()
     
     nevents=0
     oldnevents=0
@@ -857,10 +889,9 @@ class MainWindow(TemplateBaseClass):
                 if newrecordedchannellength<len(d.recordedchannel):
                     del d.recordedchannel[0:len(d.recordedchannel)-newrecordedchannellength]
                 d.recordedchannellength=newrecordedchannellength
-            if self.nevents%self.numrecordeventsperfile==0:
-                if self.savetofile: # if writing, close and open new file
-                    self.record()
-                    self.record()
+            if self.savetofile and self.neventsinfile>=self.numrecordeventsperfile: # close it and open a new file
+                self.record()
+                self.record()
             if d.getone and not d.timedout: self.dostartstop()
 
     def drawtext(self): # happens once per second
@@ -967,19 +998,29 @@ if __name__ == '__main__':
         app.setFont(font);
         win = MainWindow()
         win.setWindowTitle('Haasoscope Qt')
+        def excepthook(etype, value, tb):
+            # An exception in a Qt handler (a control, a timer) otherwise aborts the program (PyQt5 5.5+) without its
+            # cleanup, and a record file that isn't closed may not be readable: print it, show it, and carry on.
+            if issubclass(etype, KeyboardInterrupt): app.quit(); return
+            traceback.print_exception(etype, value, tb)
+            try: win.ui.statusBar.showMessage("Error: "+str(value)+" (see the console)")
+            except Exception: pass
+        sys.excepthook = excepthook
         if not d.setup_connections():
             print("Exiting now - failed setup_connections!")
             sys.exit(1)
         if trigboardport!="":
-            if trigboardport=="auto":
-                trigboardport=d.trigserport
-                if trigboardport=="":
-                    print("-tauto: no trigger board (CP2102 serial port) found - exiting!")
-                    d.cleanup()
-                    sys.exit(1)
-            trigboard = HaasoscopeTrigLibQt.HaasoscopeTrig(trigboardport)
-            if not trigboard.get_firmware_version():
-                print("couldn't get trigboard firmware version - exiting!")
+            # -tauto: try each CP2102 serial port (ESP32 boards use it too) until one answers like a trigger board
+            for port in (d.trigserports if trigboardport=="auto" else [trigboardport]):
+                try: tb = HaasoscopeTrigLibQt.HaasoscopeTrig(port)
+                except SerialException:
+                    print("could not open",port); continue
+                if tb.get_firmware_version():
+                    trigboard, trigboardport = tb, port
+                    break
+                tb.ser.close()
+            if trigboard is None:
+                print("no trigger board found (on the CP2102 serial ports)" if trigboardport=="auto" else "couldn't get trigboard firmware version","- exiting!")
                 d.cleanup()
                 sys.exit(1)
             trigboard.setrngseed()

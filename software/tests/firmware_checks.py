@@ -1,6 +1,6 @@
 """Checks of the board's firmware over raw serial (no library), on a lone board.
 
-usage: python firmware_checks.py PORT [all|i2c|reset|clock|spi|coincidence|slowadc|args ...]
+usage: python firmware_checks.py PORT [all|i2c|reset|clock|spi|coincidence|slowadc|args|settings|wait|limits ...]
 
   i2c     (v27+) bursts of host I2C writes (to the first MCP23017's DEFVALA register, which the board does not use)
           and of gain toggles (134), each checked by reading the register back; the LED blinker still gets written.
@@ -12,9 +12,14 @@ usage: python firmware_checks.py PORT [all|i2c|reset|clock|spi|coincidence|slowa
   slowadc (v28+) the number of slow-ADC samples (120) is limited to 1-2047, so 0 or too many can't hang the board.
   args    (v29+) the number of samples to send (122) and the trigger point (121) are clamped whole: too big an
           argument gives the most there is, not what is left of it in 13 bits (8200 samples were 8 before).
+  settings (v32+) the settings readback (157): its checksum, the values 147 resets to, and values sent.
+  wait    (v32+) a command sent while the board waits for a trigger (asked for its event, with none coming) is
+          taken at once, not lost: the settings show it.
+  limits  (v32+) the arguments of 121, 123, 124, 125, 135, 136 and 145 are kept in range (157 shows what was kept).
 
-Every check prints what it found and OK or FAIL; a check needing newer firmware than the board's is skipped. The
-board is left in its 147 (reset) state, with ID 0: start the GUI (or the library's init) afterwards.
+Every check prints what it found and OK or FAIL; a check needing newer firmware than the board's is skipped. It turns
+the ADCs on and sets them up first (firmware 32+ turns them off at startup), and off again at the end. The board is
+left in its 147 (reset) state, with ID 0: start the GUI (or the library's init) afterwards.
 """
 import sys, time, random
 from serial import Serial
@@ -63,6 +68,11 @@ cmd(0); cmd(20); cmd(30); drain() # ID 0, the last board (a lone board: no trigg
 v = version()
 if v is None: print('the board does not answer'); sys.exit(1)
 print('firmware version', v)
+# The ADCs on (their shutdown lines are on the first port expander's port B) and set up, as the library's init does
+for c in ([136, 2, 0x20, 0x01, 0x00, 0, 200], [136, 2, 0x20, 0x13, 0x0f, 0, 200], # port B outputs, ADCs on, DC coupling
+          [131, 10, 90], [131, 8, 0], [131, 6, 16], [131, 4, 27], [131, 5, 27], [131, 1, 0]): # ADC reset and setup (as tellSPIsetup)
+    cmd(*c); time.sleep(0.01)
+drain()
 
 if wanted('i2c', 27):
     random.seed(1)
@@ -185,7 +195,66 @@ if wanted('args', 29):
     check(low is not None and low == top and four != top, f'121 8194 is the most too, not 2 (or 4): wraps at {low}, not {four}')
     version(); cmd(131, 6, 0x10); time.sleep(0.02) # (147 resets the trigger settings) test pattern off
 
-cmd(0); drain()
+def settings(): # 157: the 24 setting bytes, or None if they don't come whole
+    ser.reset_input_buffer(); cmd(157); r = ser.read(26)
+    if len(r) == 26 and sum(r[:24]) & 0xffff == r[24] | r[25] << 8: return r[:24]
+    return None
+def u16(r, i): return r[i] | r[i + 1] << 8
+
+if wanted('settings', 32):
+    version(); s = settings()
+    check(s is not None, '157 sends 24 bytes and their sum')
+    if s is not None:
+        got = dict(thresholds=(s[1], s[2]), channels_type=s[3], point=u16(s, 6), sent=u16(s, 8), timebase=s[10],
+                   skip_blocks=s[11], speed=s[12], delay=u16(s, 13), flags=s[15], gain_oversamp=s[16], lockin=u16(s, 17))
+        want = dict(thresholds=(0x80, 0xff), channels_type=0xf1, point=2048, sent=0, timebase=1, skip_blocks=4, speed=5,
+                    delay=0, flags=1, gain_oversamp=3, lockin=0)
+        for k in want: check(got[k] == want[k], f'after 147, {k} is {got[k]} (expect {want[k]})')
+    cmd(127, 0x42); cmd(122, 1, 44); cmd(124, 3); cmd(135, 0, 7); cmd(143); cmd(129, 0x20, 0x05); time.sleep(0.02)
+    s = settings()
+    check(s is not None and (s[1], u16(s, 8), s[10], u16(s, 13), s[15] >> 7, u16(s, 4)) == (0x42, 300, 3, 7, 1, 0x2005),
+          f'157 shows what was sent (threshold, samples, timebase, delay, high-res, time over threshold): '
+          f'{(s[1], u16(s, 8), s[10], u16(s, 13), s[15] >> 7, hex(u16(s, 4))) if s else None}')
+    version()
+
+if wanted('wait', 32):
+    # no rolling trigger, and no channel triggering: nothing fires (not 57: a board then triggers only from its trigger
+    # input on the right, which on a lone board isn't connected, and fires now and then)
+    version(); cmd(102); cmd(131, 6, 0x10)
+    for c in range(4): cmd(130, c)
+    time.sleep(0.02)
+    ser.reset_input_buffer(); cmd(100); time.sleep(0.05); cmd(153, 0); time.sleep(0.1) # it waits for a trigger (up to 2 s)
+    t0 = time.time(); cmd(127, 0x37); cmd(157); r = ser.read(26); dt = time.time() - t0
+    ok = len(r) == 26 and sum(r[:24]) & 0xffff == r[24] | r[25] << 8
+    check(ok and r[1] == 0x37 and dt < 0.5, f'127 then 157 while it waits: {len(r)} bytes in {dt:.2f} s, '
+          f'threshold {r[1] if ok else None} (expect 26 bytes at once, threshold {0x37})')
+    time.sleep(2.2); extra = readall()
+    check(not extra, f'no event comes afterwards ({len(extra)} bytes)')
+    version()
+
+if wanted('limits', 32):
+    version()
+    def after(*c):
+        cmd(*c); time.sleep(0.02); return settings()
+    s = after(123, 20); check(s is not None and s[11] >> 4 == 12, f'123 20 keeps {s[11] >> 4 if s else None} (expect 12)')
+    s = after(124, 30); check(s is not None and s[10] == 22, f'124 30 keeps {s[10] if s else None} (expect 22)')
+    s = after(125, 40); check(s is not None and s[12] == 30, f'125 40 keeps {s[12] if s else None} (expect 30)')
+    version()
+    s = after(135, 0x10, 0); check(s is not None and u16(s, 13) == 1000, f'135 4096 keeps {u16(s, 13) if s else None} (expect 1000)')
+    for n in (0, 6, 7):
+        s = after(145, n); check(s is not None and s[11] & 7 == 4, f'145 {n} is ignored: {s[11] & 7 if s else None} channels (expect 4)')
+    cmd(122, 0, 100); time.sleep(0.01)
+    for tp, want in ((200, 84), (1, 4), (50, 50)):
+        s = after(121, tp >> 8, tp & 255); check(s is not None and u16(s, 6) == want, f'121 {tp} with 100 samples sent keeps {u16(s, 6) if s else None} (expect {want})')
+    cmd(122, 0, 10); time.sleep(0.01)
+    s = after(121, 0, 9); check(s is not None and u16(s, 6) == 5, f'121 9 with 10 samples sent keeps {u16(s, 6) if s else None} (expect 5, the middle)')
+    before = i2cread(0x20, 0x06) # (DEFVALA of the first I/O expander, unused by the board)
+    for n in (0, 4, 255): cmd(136, n, 0x20, 0x06, 0x5a, 0, 200) # a bad byte count: ignored
+    time.sleep(0.05); vv = version(); afterwards = i2cread(0x20, 0x06)
+    check(vv == v and afterwards == before, f'136 with 0, 4 or 255 bytes is ignored: register {before} then {afterwards}, version {vv}')
+    version()
+
+cmd(136, 2, 0x20, 0x13, 0xff, 0, 200); cmd(0); drain() # the ADCs off again (so the board doesn't sit there heating)
 print('all checks OK' if nfail == 0 else f'{nfail} checks FAILED')
 ser.close()
 sys.exit(1 if nfail else 0)

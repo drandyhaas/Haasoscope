@@ -85,14 +85,20 @@ set_input_delay -clock { clk_50 } 1 [get_ports i2c_*]
 
 set_input_delay -clock { usb_clk60 } 1 {usb_txe_busy usb_rxf}
 
-set_input_delay -clock { clk_mainadc } 1 [get_ports ext_trig_in]
-set_input_delay -clock { clk_mainadc } 1 [get_ports spareleft]
-set_input_delay -clock { clk_mainadc } 1 [get_ports trig_in*]
+# The trigger inputs from the neighbouring boards (trig_in*) and the external trigger come from other boards' clocks
+# (the same frequency, but at a phase set by each board's clock phase calibration, not by placement here), and the
+# trigger board's calibration signal (spareleft) is asynchronous: not timed (the 1 ns input delays were made up, like
+# the ADC data's). Each goes into one register first (spareleft into a synchronizer), so registers can't disagree.
+set_false_path -from [get_ports {ext_trig_in spareleft trig_in*}]
 
-set_input_delay -clock { clk_mainadc } 1 [get_ports din1*]
-set_input_delay -clock { clk_mainadc } 1 [get_ports din2*]
-set_input_delay -clock { clk_mainadc2 } 1 [get_ports din3*]
-set_input_delay -clock { clk_mainadc2 } 1 [get_ports din4*]
+# The ADC data (din1-4) go straight into the I/O cells' input registers (FAST_INPUT_REGISTER in serial1.qsf), clocked
+# by the PLL outputs that also clock the ADCs (clk_flash_out, clk_flash_out_2), so when they are sampled is set by the
+# silicon and the board, not by placement. Static timing can't sign this interface off: over the timing models'
+# corners the round trip (the clock out to the ADC, its 2.1-5.8 ns output delay, the data back in) moves by more than
+# the 8 ns sample period leaves room for. Not timed (the 1 ns input delays these had were made up, and the fitter
+# added input delay chains to meet hold against them); the margin is measured on a board instead, by sweeping the
+# ADC's own output delay: see software/tests/adc_timing_check.py.
+set_false_path -from [get_ports {din1* din2* din3* din4*}]
 # The logic analyzer inputs are asynchronous: sampled as they come (the max -4 / min 4 delays were an inverted window)
 set_false_path -from [get_ports digital_in*]
 
@@ -107,7 +113,12 @@ set_output_delay -clock { clk_50 } 1 [get_ports div_out]
 set_output_delay -clock { clk_50 } 1 [get_ports format_out]
 set_output_delay -clock { clk_50 } 1 [get_ports outsel_out]
 set_output_delay -clock { clk_50 } 1 [get_ports i2c_*]
-set_output_delay -clock { clk_50 } 1 [get_ports outclk_pin]
+# outclk_pin passes this board's PLL reference (its oscillator, or clock_in) on to the next board, through a mux in
+# the logic: not a clock or data of this board's PLL, so it was never timed, and its delay could move with each build,
+# shifting the next board's clock phase (and its calibration). Kept short, as v31 had it (6.42 ns at the slow corner,
+# most of it the pins' own delays), so the fitter takes a direct route each time. (A minimum delay as well made the
+# fitter pad the route, which then missed the maximum.)
+set_max_delay -from [get_ports {clock_ext_osc clock_in}] -to [get_ports outclk_pin] 6.6
 
 set_output_delay -clock { clk_50 } 1 [get_ports pin_*]
 set_output_delay -clock { usb_clk60 } 1 [get_ports pin_*] -add_delay
@@ -120,7 +131,7 @@ set_output_delay -clock { clk_50 } -min 1 {usb_wr usb_siwu usb_pwrsv usb_oe usb_
 set_output_delay -clock { clk_50 } -max 1 {usb_wr usb_siwu usb_pwrsv usb_oe usb_rd}
 set_output_delay -clock { usb_clk60 } -min 1 {usb_wr usb_siwu usb_pwrsv usb_oe usb_rd} -add_delay
 set_output_delay -clock { usb_clk60 } -max 1 {usb_wr usb_siwu usb_pwrsv usb_oe usb_rd} -add_delay
-# clk_flash_out(_2) are the ADCs' clocks, straight from the PLL to its dedicated clock-out pins: clocks, not data
+# clk_flash_out(_2) are the ADCs' clocks, from the PLL (through the global clock network) to their pins: clocks, not data
 # (they had output delays, and setup and hold multicycles of 2, which also relaxed hold by a whole cycle)
 set_false_path -to [get_ports {clk_flash_out clk_flash_out_2}]
 
@@ -167,10 +178,10 @@ set_false_path -to [get_registers processor:inst|screenwren*]
 
 #ignore for now, don't understand it
 #set_false_path -from [get_registers processor:inst|clockbitstowaitlockin*]
-# The lock-in accumulates in LOCKIN1, which comes at most every 4 clocks, from RAM outputs and sums that settle 2
-# clocks after the previous one: 2 clocks for the multiply-accumulate (it was a false path, i.e. not timed at all)
-set_multicycle_path -to [get_registers processor:inst|lockinresult*] -setup -end 2
-set_multicycle_path -to [get_registers processor:inst|lockinresult*] -hold -end 1
+# (The lock-in's multiply-accumulate is pipelined over LOCKIN1-3 since v32, each step in one clock: no multicycle. The
+# multicycle of 2 it had also covered the add's enable, which could then have added a product twice.)
+# The loss-of-lock flag for 156 is set straight from the PLL's locked output (asynchronous), and synchronized after
+set_false_path -to [get_registers {processor:inst|unlock_flag}]
 #probably don't care about these
 #set_false_path -to [get_registers processor:inst|sendincrementfast*]
 #set_false_path -from [get_registers lp_ram_dp*] -to [get_registers processor:inst|chan*mean*]

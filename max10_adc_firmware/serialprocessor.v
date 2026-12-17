@@ -111,6 +111,10 @@ clock_in, clk_adc, pll_locked);
 	// The gain/oversampling relays (port A of the first MCP23017) need writing out: set by 134, 141 and 147, which change
 	// gainsw/oversamp. Written with the values current when the write starts, after any waiting host request.
 	reg gainportdirty=0;
+	// The ADCs off at startup (power-up or a reload of the FPGA): their shutdown lines are on the first port expander's
+	// port B, which keeps its state through a reload, and the ADCs were left on (heating the board) by a host program
+	// that quit without its cleanup. 3 I2C writes, counted down here; the library's init turns the ADCs on.
+	reg [1:0] startupi2c=2'd3;
 	// An SPI write to the ADCs (131) for the SPI engine in oscillo (on its own clock), so the command decoder can go
 	// straight back to reading commands while it is sent: see the start of the main always block. A 131 takes longer
 	// to arrive over serial than the SPI write takes, so one waiting write is enough.
@@ -121,10 +125,11 @@ clock_in, clk_adc, pll_locked);
 	reg spiidle_prev=0;
 	reg [11:0] spitimer=0;
 
-  localparam READ=0, SOLVING=1, WAITING=2, WRITE_EXT1=3, WRITE_EXT2=4, WAIT_ADC1=5, WAIT_ADC2=6, WRITE_BYTE1=7, WRITE_BYTE2=8, READMORE=9, 
+  localparam READ=0, SOLVING=1, WAITING=2, WRITE_EXT1=3, WRITE_EXT2=4, WAIT_ADC1=5, WAIT_ADC2=6, WRITE_BYTE1=7, WRITE_BYTE2=8, READMORE=9,
 	WRITE1=10, WRITE2=11,SPIWAIT=12,I2CWAIT=13,I2CSEND1=14,I2CSEND2=15,
 	WRITE_USBFAST_EXT1=16, WRITE_USBFAST_EXT2=17,
 	LOCKIN1=18,LOCKIN2=19,LOCKIN3=20,LOCKINWRITE1=21,LOCKINWRITE2=22,
+	SETTINGS1=23, SETTINGS2=29,
 	WRITE_USB_EXT1=24, WRITE_USB_EXT2=25, WRITE_USB_EXT3=26, WRITE_USB_EXT4=27, WRITE_USB_EXT5=28,
 	PLLCLOCK=30;
   reg[4:0] state,i2cstate;
@@ -140,25 +145,32 @@ clock_in, clk_adc, pll_locked);
   reg writebyte;//whether we're sending the first or second byte (since it's 12 bits from the Max10 ADC)
   reg[7:0] bytesread, byteswanted;
   reg thecounterbit, thecounterbitlockin;
-  reg [7:0] clockbitstowait=5, clockbitstowaitlockin=3; //wait 2^clockbitstowait (8?) ticks before sending each data byte
+  reg [7:0] clockbitstowait=5; //wait 2^clockbitstowait (8?) ticks before sending each data byte
   reg [3:0] sendincrement = 0; //skip 2**sendincrement bytes each time
   output reg [ram_width-1:0] nsmp = 0; // samplestosend
   reg [7:0] chanforscreen=0;
   reg autorearm=0;
-  integer thecounter=0, timeoutcounter=0, serialdelaytimer=0,serialdelaytimerwait=0;
+  integer thecounter=0;
+  reg [26:0] timeoutcounter=0; // (counts to 100000000)
+  reg [21:0] serialdelaytimer=0, serialdelaytimerwait=0; // (up to 50*1000, see 135)
+  reg [9:0] serialdelayarg=0; // the argument of 135 (for 157)
   reg[4:0] serialdelaycounter=0;
+  // A byte that came in while waiting for a trigger (WAITING): the wait ends (the event can be asked for again), and
+  // READ takes the byte as the next command. (Before v32 every byte was dropped then, for up to 2 s.)
+  reg rxpend=0;
+  reg [7:0] rxpenddata=0;
   // Cycles since the last received byte. The host streams the bytes of a command
   // back-to-back, so a long gap part-way through a multi-byte command means a byte
   // was lost or corrupted (the UART drops framing-error bytes). Used to resync the
   // command FSM out of READMORE instead of swallowing the next command's bytes.
-  integer rxgapcounter=0;
+  reg [23:0] rxgapcounter=0; // (counts to READMORE_IDLE_TIMEOUT)
   localparam READMORE_IDLE_TIMEOUT = 12500000; // 0.25 s at 50 MHz - far longer than any
                                                // valid inter-byte gap, much shorter than a hang
   // Cycles spent waiting on the FT232H USB2 hat during an event write. With no hat attached
   // (or nothing reading it on the PC) TXE# never signals ready and the fast-USB 60 MHz clock
   // never runs, so without a limit the FSM would wait forever and ignore all serial commands
   // until reset. After USB_WAIT_TIMEOUT the write is abandoned and the FSM returns to READ.
-  integer usbwaitcounter=0;
+  reg [23:0] usbwaitcounter=0; // (counts to USB_WAIT_TIMEOUT)
   localparam USB_WAIT_TIMEOUT = 12500000; // 0.25 s at 50 MHz - a working hat drains in microseconds
   // Event readout with command 153 (instead of 51) appends a 16-bit sum of all the event's bytes, so the
   // host can verify every event it gets over serial and simply re-request it (153 again, without
@@ -207,6 +219,34 @@ clock_in, clk_adc, pll_locked);
   always @(posedge clk) pll_locked_s <= {pll_locked_s[1:0], pll_locked};
   wire pll_lost = !pll_locked_s[2];
 
+  // For checking the board's clock (156): a free-running count of clk's cycles (the host compares it with its own
+  // clock), and how many times the PLL has lost lock since power-up (stops at 255; the lock at power-up isn't
+  // counted). A flaky oscillator (e.g. a bad solder joint) makes the PLL lose lock, or its clocks wander.
+  // clk comes from that PLL and can stop while it is unlocked (it resets itself on a loss of lock), so a loss of lock
+  // sets unlock_flag at once, without clk; once the PLL is locked again it is counted and cleared. (Several losses
+  // while clk is stopped count as one.) It powers up set, and that first one, the lock at power-up, isn't counted.
+  reg [31:0] clkcycles=0;
+  reg [7:0] pll_unlocks=0;
+  reg unlock_flag=1'b1, unlock_clr=1'b0;
+  always @(posedge clk or negedge pll_locked)
+    if (!pll_locked) unlock_flag <= 1'b1;
+    else if (unlock_clr) unlock_flag <= 1'b0;
+  reg [2:0] unlock_s=0;
+  reg [2:0] unlock_hold=0; // clocks until the cleared flag has come through unlock_s
+  reg powerup_lock=1'b1;
+  always @(posedge clk) begin
+    clkcycles <= clkcycles+1;
+    unlock_s <= {unlock_s[1:0], unlock_flag};
+    unlock_clr <= 1'b0;
+    if (unlock_hold!=0) unlock_hold <= unlock_hold-1'b1;
+    else if (unlock_s[2] && !pll_lost) begin
+      if (!powerup_lock && pll_unlocks!=8'hff) pll_unlocks <= pll_unlocks+1'b1;
+      powerup_lock <= 1'b0;
+      unlock_clr <= 1'b1;
+      unlock_hold <= 3'd6;
+    end
+  end
+
   // The trigger rate counter counts at 125 MHz: copy it into this clock domain register to register (the clocks are
   // from the same PLL), so the path into the byte mux below is all in clk's domain.
   reg [31:0] trigratecounter_s=0;
@@ -245,8 +285,27 @@ clock_in, clk_adc, pll_locked);
   integer lockinresult1;
   integer lockinresult2;
   reg [15:0] lockinnumtoshift = 0;
-  reg [31:0] chan2mean, chan3mean;
+  reg [20:0] chan2mean, chan3mean; // the sums of the (up to 8192) 8-bit samples (21 bits), then the means
+  reg signed [8:0] lockind2, lockind3; // a sample minus its channel's mean
+  reg signed [17:0] lockinprod; // and their product: a 9x9 multiply (it was 32x32, in logic elements)
   reg calcmeans;
+  // The lock-in sums over the event's samples: nsmp of them from the event's start (all 2**ram_width if nsmp is 0),
+  // rounded down to a power of 2 so the means are a shift. Pipelined: LOCKIN1 takes the differences from the means,
+  // LOCKIN2 multiplies them, LOCKIN3 adds the product to the sum lockinacc says (1: lockinresult2, 2: lockinresult1).
+  reg [3:0] lockinbits=0; // log2 of the number of samples summed
+  reg [ram_width:0] lockinN=0; // the number of samples summed
+  reg [ram_width-1:0] lockinstart=0; // the event's first sample
+  reg [1:0] lockinacc=0;
+  reg [15:0] lockinsum=0; // the sum of the 16 lock-in bytes, sent after them when the event was asked for with 153
+  reg lockin_reading=0; // the lock-in reads the RAMs on clk with the slow address, also when fast USB2 is on
+  function [3:0] floorlog2; // the index of the highest bit set (0 for 0)
+    input [ram_width-1:0] v;
+    integer k;
+    begin
+      floorlog2=0;
+      for (k=0; k<ram_width; k=k+1) if (v[k]) floorlog2=k;
+    end
+  endfunction
   
   //for clock phase
   reg[7:0] pllclock_counter=0;
@@ -350,7 +409,22 @@ clock_in, clk_adc, pll_locked);
     // when no host request is waiting, and their change is only marked done once it was actually sent.
     if (i2cstate!=READ) i2cgo=0; // the engine took the request
     else if (!i2cgo) begin
-      if (i2cpend) begin
+      if (startupi2c!=0) begin // (first, before any host request)
+        i2c_addr=8'h20; // the first mcp io expander
+        i2c_datacounttosend=2;
+        case (startupi2c)
+          // IOCONA in the expander's other register layout (BANK=1), which a stray write can leave until a power cycle:
+          // back to the usual layout (where 0x05 is GPINTENB, 0 as at power-up), as the library's resetchips does
+          2'd3: begin i2cdata[0]=8'h05; i2cdata[1]=8'h00; end
+          2'd2: begin i2cdata[0]=8'h13; i2cdata[1]=8'hff; end // port B high: the ADCs' shutdown lines on (and DC coupling), as the library's cleanup leaves it
+          default: begin i2cdata[0]=8'h01; i2cdata[1]=8'h00; end // then port B as outputs (they're inputs at power-up)
+        endcase
+        i2cdata[2]=0;
+        i2cdoread=0;
+        startupi2c=startupi2c-2'd1;
+        i2cgo=1;
+      end
+      else if (i2cpend) begin
         i2c_addr=i2cpaddr;
         i2cdata[0]=i2cpdata[0]; i2cdata[1]=i2cpdata[1]; i2cdata[2]=i2cpdata[2];
         i2c_datacounttosend=i2cpcount;
@@ -414,8 +488,10 @@ clock_in, clk_adc, pll_locked);
 		  addonetoextradata=0;
 		  serialdelaycounter=0;
 		  trigratecountreset=0;
-        if (rxReady) begin
-			 readdata = rxData;
+		  lockin_reading=0;
+        if (rxReady || rxpend) begin
+			 readdata = rxpend ? rxpenddata : rxData; // (a byte that ended a WAITING, or a new one)
+			 rxpend=0;
           state = SOLVING;
         end
       end
@@ -658,6 +734,7 @@ clock_in, clk_adc, pll_locked);
 					if (readdata==119) getadcadr<=17;//send the data from the temp sensor
 					else getadcadr<=(readdata-110);//send the data from adc, so 110->0 (pin AIN1), 111->1 (pin 6), up to 118->8 (pin 14)
 					writesamp<=0;
+					timeoutcounter=0;
 					state=WAIT_ADC1;
 				end
 			end
@@ -682,7 +759,9 @@ clock_in, clk_adc, pll_locked);
 				if (bytesread<byteswanted) state=READMORE;
 				else begin
 					cmdarg={extradata[0],extradata[1]};//(triggerpoint has only ram_width bits: 8192 would become 0, 9000 808...)
-					if (cmdarg>(2**ram_width)-16) triggerpoint=(2**ram_width)-16;
+					// 4 to 16 before the end of the samples sent (122): further on, the readout window would hold no trigger
+					if (nsmp!=0 && nsmp<20) triggerpoint=nsmp/2;
+					else if (cmdarg+16>((nsmp==0) ? (2**ram_width) : nsmp)) triggerpoint=((nsmp==0) ? (2**ram_width) : nsmp)-16;
 					else if (cmdarg<4) triggerpoint=4;
 					else triggerpoint=cmdarg[ram_width-1:0];
 					state=READ;
@@ -697,7 +776,7 @@ clock_in, clk_adc, pll_locked);
 					cmdarg={extradata[0],extradata[1]};
 					if (cmdarg>=2**ram_width) nsmp=0;//all of the RAM, as 0 asks (and as 8192 used to give by wrapping to 0)
 					else nsmp=cmdarg[ram_width-1:0];
-					if (triggerpoint>(nsmp-5)) triggerpoint=nsmp/2;
+					if (nsmp!=0 && triggerpoint+5>nsmp) triggerpoint=nsmp/2; // (nsmp-5 wrapped for nsmp 1-4, so it wasn't moved)
 					state=READ;
 				end
 			end
@@ -707,7 +786,7 @@ clock_in, clk_adc, pll_locked);
 				newcomdata=1; //pass it on
 				if (bytesread<byteswanted) state=READMORE;
 				else begin
-					sendincrement=extradata[0];
+					sendincrement = (extradata[0]>ram_width-1) ? ram_width-1 : extradata[0]; // (13+ moved a whole channel per byte)
 					state=READ;
 				end
 			end
@@ -718,7 +797,6 @@ clock_in, clk_adc, pll_locked);
 				else begin
 					if (extradata[0]>22) extradata[0]=22;
 					downsample=extradata[0];
-					clockbitstowaitlockin = (extradata[0]>2) ? extradata[0]-2 : 0; // TODO - seems to work OK (below 2 it wrapped to 254+, and the lock-in waited forever)
 					state=READ;
 				end
 			end
@@ -838,7 +916,11 @@ clock_in, clk_adc, pll_locked);
 				newcomdata=1; //pass it on
 				if (bytesread<byteswanted) state=READMORE;
 				else begin
-					serialdelaytimerwait=50*(256*extradata[0]+extradata[1]); // 50 * amount given, so amount given in microseconds (20ns*50=1us) (except for the flipping clockbitstowait, so actually 2 us steps!)
+					// 50 * amount given, so amount given in microseconds (20ns*50=1us) (except for the flipping clockbitstowait, so
+					// actually 2 us steps!). At most 1000: more kept the board deaf for minutes per event (the host uses up to 400).
+					if (256*extradata[0]+extradata[1]>1000) serialdelayarg=1000;
+					else serialdelayarg=256*extradata[0]+extradata[1];
+					serialdelaytimerwait=50*serialdelayarg;
 					state=READ;
 				end
 			end
@@ -851,7 +933,9 @@ clock_in, clk_adc, pll_locked);
 					//i2c_addr = 7'b0100000;// 0x20 // for all 3 pins of (last 3 digits) to GND of MCP23017
 					//i2c_addr = 7'b0100001;// 0x21 // for all a pin to VCC of MCP23017
 					//i2c_addr = 7'b1100000;// 0x60 // for MCP4728
-					if (extradata[5]==myid || extradata[5]==200) begin // only pay attention if the board is broadcast (id 200) or for my id!
+					// only pay attention if the board is broadcast (id 200) or for my id! And only to 1-3 bytes: more would send
+					// zeros (i2cdata[3-7] aren't set) into the following registers, 0 a lone address byte (a garbled command)
+					if ((extradata[5]==myid || extradata[5]==200) && extradata[0]>=1 && extradata[0]<=3) begin
 						// (queued for the I2C engine: see the start of the always block)
 						i2cpcount=extradata[0];//how many bytes of info to send (not counting address)
 						i2cpaddr=extradata[1]; // get address to write to
@@ -950,7 +1034,7 @@ clock_in, clk_adc, pll_locked);
 				newcomdata=1; //pass it on
 				if (bytesread<byteswanted) state=READMORE;
 				else begin
-					blockstosend = extradata[0];
+					if (extradata[0]>=1 && extradata[0]<=5) blockstosend = extradata[0]; // (4 channels, and the logic analyzer; 0, 6 and 7 sent a stale byte, 8+ wrapped)
 					state=READ;
 				end
 			end
@@ -985,7 +1069,7 @@ clock_in, clk_adc, pll_locked);
 				end
 				else begin
 					ioCountToSend = 1;
-					data[0]=30; // this is the firmware version (28: 147 also resets the gain relays, SPI writes queued, slow ADC readout fixed, ext trigger delays up to 31, 4-channel coincidence; 29: 121/122 clamp their whole argument, USB2 hat write line idle from power-up, spare pins locked; 30: idle state machines while the PLL is unlocked, safe state machines, cleaner clock crossings)
+					data[0]=32; // this is the firmware version (28: 147 also resets the gain relays, SPI writes queued, slow ADC readout fixed, ext trigger delays up to 31, 4-channel coincidence; 29: 121/122 clamp their whole argument, USB2 hat write line idle from power-up, spare pins locked; 30: idle state machines while the PLL is unlocked, safe state machines, cleaner clock crossings; 31: ADC data captured in the I/O registers, narrower counters, 9x9 lock-in multiplies, 156 clock check; 32: a command ends the wait for a trigger, lock-in over the event's samples in 3 ms with a checksum, 157 settings readback, arguments checked, the ADCs off at startup)
 					state=WRITE1;
 				end
 				
@@ -1019,6 +1103,8 @@ clock_in, clk_adc, pll_locked);
 				do_fast_usb=0;
 				usbdonecounterslow=0;
 				lockinnumtoshift=0; // (a stale one sent lock-in bytes ahead of every event)
+				triggertot=0;
+				serialdelayarg=0; serialdelaytimerwait=0;
 				clkwatch_test=0;
 				nselftrigcoincidentreq=0;
 				selftrigtempholdtime=10;
@@ -1081,6 +1167,36 @@ clock_in, clk_adc, pll_locked);
 					state=WRITE1;
 				end
 			end
+			else if (readdata==156) begin // send the clock check: clk's cycle count (4 bytes, low byte first), the PLL's
+				// loss-of-lock count, and a check byte (the sum of those 5 bytes)
+				if (serial_passthrough) begin
+					comdata=readdata;
+					newcomdata=1; //pass it on
+					state=READ;
+				end
+				else begin
+					data[0]=clkcycles[7:0];
+					data[1]=clkcycles[15:8];
+					data[2]=clkcycles[23:16];
+					data[3]=clkcycles[31:24];
+					data[4]=pll_unlocks;
+					data[5]=clkcycles[7:0]+clkcycles[15:8]+clkcycles[23:16]+clkcycles[31:24]+pll_unlocks;
+					ioCountToSend = 6;
+					state=WRITE1;
+				end
+			end
+			else if (readdata==157) begin // send the settings, for the host to check them (see SETTINGS1), and their 16-bit sum
+				if (serial_passthrough) begin
+					comdata=readdata;
+					newcomdata=1; //pass it on
+					state=READ;
+				end
+				else begin
+					ioCount=0;
+					evsum=0;
+					state=SETTINGS1;
+				end
+			end
 			else if (155==readdata) begin
 				//tell them to toggle the clock-in watch self-test (it then watches an internal 25 MHz signal instead of clock_in)
 				clkwatch_test=~clkwatch_test;
@@ -1090,6 +1206,11 @@ clock_in, clk_adc, pll_locked);
 			end
 
 			else state=READ; // if we got some other command, just ignore it
+			// Pass each byte on once. A command with arguments comes through here twice; the second time, READMORE has
+			// just passed its last argument byte on, so it doesn't pass its own byte on again: newcomdata stayed high
+			// for a second clock with the command byte in comdata, which the next board got instead of the argument
+			// whenever its forwarder was busy on the first clock.
+			if (bytesread!=0) newcomdata=0;
       end
 		
 		PLLCLOCK: begin // to step the clock phase, you have to toggle scanclk a few times
@@ -1106,7 +1227,12 @@ clock_in, clk_adc, pll_locked);
 		WAITING: begin
 			newcomdata<=0; //set this back, to just send out data once
 			timeoutcounter=timeoutcounter+1;
-			if (ext_data_ready) begin // can read out
+			if (rxReady) begin // a new command: stop waiting (the event stays, for the next request), and take it
+				rxpenddata=rxData;
+				rxpend=1;
+				state=READ;
+			end
+			else if (ext_data_ready) begin // can read out
 				SendCount= 0;
 				evsum=0;
 				timeoutcounter=0; // the readout gets its own timeout, however late in the wait the trigger came
@@ -1114,13 +1240,18 @@ clock_in, clk_adc, pll_locked);
 				rdaddress_slow = wraddress_triggerpoint - triggerpoint;// - 1;
 				rdadtwo_slow = rdaddress_slow;
 				thecounterbit=thecounter[clockbitstowait];
-				thecounterbitlockin=thecounter[clockbitstowaitlockin];
+				thecounterbitlockin=thecounter[0];
 				if (lockinnumtoshift>0) begin
 					lockinresult1=0;
 					lockinresult2=0;
 					chan2mean=0;
 					chan3mean=0;
-					calcmeans=1;
+					calcmeans=0;
+					lockinacc=0;
+					lockinstart=rdaddress_slow;
+					lockinbits = (nsmp==0) ? ram_width : floorlog2(nsmp);
+					lockinN = 1; lockinN = lockinN << lockinbits;
+					lockin_reading=1; // (the RAMs' read clock and address switch to these: ramsettle gives them time)
 					state=LOCKIN1;
 				end
 				else begin
@@ -1146,7 +1277,9 @@ clock_in, clk_adc, pll_locked);
 		end
 		LOCKIN1: begin
 			rden = 1;
-			if ( (thecounter[clockbitstowaitlockin]!=thecounterbitlockin) && ramsettle==RAM_SETTLE ) begin // (and the first sample has come out of the RAM)
+			timeoutcounter=timeoutcounter+1;
+			if ( (thecounter[0]!=thecounterbitlockin) && ramsettle==RAM_SETTLE ) begin // a sample every 4 clocks (and the first sample has come out of the RAM)
+			lockinacc=0;
 			case(SendCount[ram_width+1:ram_width]) // we go through the samples 4 times
 				0: begin
 					// first time through we calculate the means
@@ -1154,48 +1287,64 @@ clock_in, clk_adc, pll_locked);
 					chan3mean = chan3mean + ram_output4;
 				end
 				1: begin
-					if (calcmeans) begin // do this just once - divide by the number of samples to get the average
-						calcmeans=0;
-						chan2mean = chan2mean/(2**ram_width); // (the sum is over all 2**ram_width samples of the RAM)
-						chan3mean = chan3mean/(2**ram_width);
-					end
-					// next time through we calculate c2 * offset c3
-					// shift rdadtwo and then accumulate
-					if (SendCount[ram_width-1:0]>lockinnumtoshift && SendCount[ram_width-1:0]<((2**ram_width)-lockinnumtoshift)) begin
-						lockinresult2 = lockinresult2 + (ram_output3-chan2mean[7:0])*(ram_output4-chan3mean[7:0]);	// accumulate the vector of channel 2 * shifted channel 3
+					// next time through we calculate c2 * offset c3 (rdadtwo is shifted below)
+					if (SendCount[ram_width-1:0]>lockinnumtoshift && SendCount[ram_width-1:0]<(lockinN-lockinnumtoshift)) begin
+						lockind2 = {1'b0,ram_output3} - {1'b0,chan2mean[7:0]}; lockind3 = {1'b0,ram_output4} - {1'b0,chan3mean[7:0]};
+						lockinacc=1; // into lockinresult2: the vector of channel 2 * shifted channel 3
 					end
 				end
 				2: begin
 					// next time through we calculate c2*c3
-					if (SendCount[ram_width-1:0]>lockinnumtoshift && SendCount[ram_width-1:0]<((2**ram_width)-lockinnumtoshift)) begin
-						lockinresult1 = lockinresult1 + (ram_output3-chan2mean)*(ram_output4-chan3mean);	// accumulate the vector of channel 2 * channel 3	
+					if (SendCount[ram_width-1:0]>lockinnumtoshift && SendCount[ram_width-1:0]<(lockinN-lockinnumtoshift)) begin
+						lockind2 = {1'b0,ram_output3} - {1'b0,chan2mean[7:0]}; lockind3 = {1'b0,ram_output4} - {1'b0,chan3mean[7:0]}; // (the means are < 256 now)
+						lockinacc=2; // into lockinresult1: the vector of channel 2 * channel 3
 					end
 				end
 				3: begin
 						
 				end
-			endcase			
-			SendCount = SendCount + 1;
-			rdaddress_slow = rdaddress_slow + 1;
+			endcase
+			if (SendCount[ram_width-1:0]==lockinN-1) begin // the last sample of this time through: back to the event's start
+				if (SendCount[ram_width+1:ram_width]==0) calcmeans=1; // (the means are divided in LOCKIN2)
+				SendCount[ram_width-1:0]=0;
+				SendCount[ram_width+1:ram_width]=SendCount[ram_width+1:ram_width]+1'b1;
+				rdaddress_slow = lockinstart;
+			end
+			else begin
+				SendCount = SendCount + 1;
+				rdaddress_slow = rdaddress_slow + 1;
+			end
 			if (SendCount[ram_width+1:ram_width]==1) rdadtwo_slow=rdaddress_slow-lockinnumtoshift;
 			else rdadtwo_slow=rdaddress_slow;
 			state=LOCKIN2;
 			end // the counter
 		end
-		LOCKIN2: begin	
+		LOCKIN2: begin
+			lockinprod = lockind2*lockind3;
+			if (calcmeans) begin // do this just once - divide by the number of samples to get the average
+				calcmeans=0;
+				chan2mean = (chan2mean >> lockinbits) & 21'hff; // (a mean is < 256: only those 8 bits of the shift are made)
+				chan3mean = (chan3mean >> lockinbits) & 21'hff;
+			end
 			state=LOCKIN3;
 		end
 		LOCKIN3: begin
-			if ( (thecounter[clockbitstowaitlockin]==thecounterbitlockin) ) begin
+			timeoutcounter=timeoutcounter+1;
+			if (lockinacc==1) lockinresult2 = lockinresult2 + lockinprod;
+			else if (lockinacc==2) lockinresult1 = lockinresult1 + lockinprod;
+			lockinacc=0;
+			if ( (thecounter[0]==thecounterbitlockin) ) begin
 			if(SendCount[ram_width+1:0]==0) begin // we're done
 				ioCount = 0;
 				SendCount = 0; // have to reset that top bit
+				lockinsum = 0;
 				state=LOCKINWRITE1;
 			end
 			else begin
 				state=LOCKIN1;
 			end
 			end // the counter
+			if ( timeoutcounter > 100000000 ) begin rden=0; state=READ; end // (it takes about 3 ms)
 		end
 		LOCKINWRITE1: begin
        if (!txBusy) begin
@@ -1209,24 +1358,28 @@ clock_in, clk_adc, pll_locked);
           else if (ioCount==7) txData = lockinresult2[7+8*3:0+8*3];			 
 			 else if (ioCount==8) txData = chan2mean[7+8*0:0+8*0];
           else if (ioCount==9) txData = chan2mean[7+8*1:0+8*1];
-          else if (ioCount==10) txData = chan2mean[7+8*2:0+8*2];
-          else if (ioCount==11) txData = chan2mean[7+8*3:0+8*3];
+          else if (ioCount==10) txData = {3'b0,chan2mean[20:16]};
+          else if (ioCount==11) txData = 0;
 			 else if (ioCount==12) txData = chan3mean[7+8*0:0+8*0];
           else if (ioCount==13) txData = chan3mean[7+8*1:0+8*1];
-          else if (ioCount==14) txData = chan3mean[7+8*2:0+8*2];
-          else if (ioCount==15) txData = chan3mean[7+8*3:0+8*3];
+          else if (ioCount==14) txData = {3'b0,chan3mean[20:16]};
+          else if (ioCount==15) txData = 0;
+          else if (ioCount==16) txData = lockinsum[7:0]; // (with 153: the 16-bit sum of the 16 bytes, low byte first)
+          else if (ioCount==17) txData = lockinsum[15:8];
 			 else txData = 0;
+          if (ioCount<16) lockinsum = lockinsum + txData;
           txStart = 1;
           state = LOCKINWRITE2;
         end
       end
       LOCKINWRITE2: begin
         txStart = 0;
-        if (ioCount < numlockinbytes-1) begin
+        if (ioCount < numlockinbytes-1+(sendcrc ? 2 : 0)) begin
           ioCount = ioCount + 1;
           state = LOCKINWRITE1;
         end
 		  else begin
+				lockin_reading=0; // (back to the fast USB2 writer's read clock and address, if it is on)
 				rdaddress_slow = wraddress_triggerpoint - triggerpoint;// - 1;
 				rdadtwo_slow = rdaddress_slow;
 				ramsettle=0;
@@ -1273,8 +1426,9 @@ clock_in, clk_adc, pll_locked);
 			end
 		end
 		WRITE_EXT2: begin
+			txStart<= 0; // one clock is enough for the UART; held for 2^clockbitstowait clocks (125 with 9+ is longer than a
+			             // byte takes to send) the UART saw it still high when done, and sent the byte again
 			if( thecounter[clockbitstowait]==thecounterbit ) begin
-				txStart<= 0;
 				if(SendCount[ram_width+2:ram_width]==blockstosend) begin // it's 5 (or more) blocks including the logic analyzer info
 					if (!checkfastusbwriting) begin
 						rden = 0;
@@ -1403,7 +1557,10 @@ clock_in, clk_adc, pll_locked);
 			//end
 		end
 		WAIT_ADC2: begin
-			if (adcvalid) begin
+			timeoutcounter=timeoutcounter+1;
+			if (timeoutcounter>12500000) state=READ; // no sample from the slow ADC for 0.25 s: give up (it takes microseconds)
+			else if (adcvalid) begin
+				timeoutcounter=0;
 				adctestout<=adcdata;
 				writeadc<=1;
 				getadcdata<=0;
@@ -1470,6 +1627,53 @@ clock_in, clk_adc, pll_locked);
         end
       end
 		
+		// 157: the settings, 24 bytes, then their 16-bit sum (low byte first). (A garbled or lost command byte can change
+		// a setting without the host knowing: a toggle flips, or an argument is taken as a command.)
+		SETTINGS1: begin
+			if (!txBusy) begin
+				case (ioCount)
+					0: txData = myid;
+					1: txData = trigthresh;
+					2: txData = trigthreshtwo;
+					3: txData = {trigchannels, triggertype};
+					4: txData = triggertot[7:0];
+					5: txData = triggertot[ram_width:8];
+					6: txData = triggerpoint[7:0];
+					7: txData = triggerpoint[ram_width-1:8];
+					8: txData = nsmp[7:0];
+					9: txData = nsmp[ram_width-1:8];
+					10: txData = downsample;
+					11: txData = {sendincrement, 1'b0, blockstosend};
+					12: txData = clockbitstowait;
+					13: txData = serialdelayarg[7:0];
+					14: txData = serialdelayarg[9:8];
+					15: txData = {highres, use_ext_trig, noselftrig, autorearm, do_usb, do_fast_usb, checkfastusbwriting, rollingtrigger};
+					16: txData = {gainsw, oversamp};
+					17: txData = lockinnumtoshift[7:0];
+					18: txData = lockinnumtoshift[15:8];
+					19: txData = {ext_trig_delay, allowsamechancoin, nselftrigcoincidentreq};
+					20: txData = selftrigtempholdtime;
+					21: txData = chanforscreen;
+					22: txData = {imthelast, outputclk, master_clock, clkwatch_test, nsamp[10:8]};
+					23: txData = nsamp[7:0];
+					24: txData = evsum[7:0];
+					25: txData = evsum[15:8];
+					default: txData = 0;
+				endcase
+				if (ioCount<24) evsum = evsum + txData;
+				txStart = 1;
+				state = SETTINGS2;
+			end
+		end
+		SETTINGS2: begin
+			txStart = 0;
+			if (ioCount<25) begin
+				ioCount = ioCount + 1;
+				state = SETTINGS1;
+			end
+			else state = READ;
+		end
+
 		 //writing out over fast usb2
 		 WRITE_USBFAST_EXT1: begin
 			send_fast_usb2=1;
@@ -1526,12 +1730,15 @@ reg[3:0] usbdonecounterslow=0;
 reg [ram_width:0] SendCount_fast=0;
 reg[1:0] usb2state;
 localparam USBFAST_IDLE=0, USBFAST_BUSY=1, USBFAST_WRITE=2, USBFAST_DONE=3;
-assign rdaddress = ((do_usb && do_fast_usb) ? rdaddress_fast : rdaddress_slow);
-assign rdadtwo = ((do_usb && do_fast_usb) ? rdaddress_fast : rdadtwo_slow);
+// The RAMs' read port: the fast USB2 writer's clock and address while it is on, except while the lock-in reads them
+// (it read one stale address then, so its sums were wrong).
+wire readfast = do_usb && do_fast_usb && !lockin_reading;
+assign rdaddress = (readfast ? rdaddress_fast : rdaddress_slow);
+assign rdadtwo = (readfast ? rdaddress_fast : rdadtwo_slow);
 assign usb_dataio = ((do_usb && do_fast_usb) ? usb_dataio_fast : usb_dataio_slow);
 assign usb_wr = ((do_usb && do_fast_usb) ? usb_wr_fast : usb_wr_slow);
 assign usb_siwu = ((do_usb && do_fast_usb) ? usb_siwu_fast : usb_siwu_slow);
-assign clk_rd = ((do_usb && do_fast_usb) ? usb_clk60 : clk);
+assign clk_rd = (readfast ? usb_clk60 : clk);
 reg [ram_width:0] nsmp2 = 0; // for timing
 reg [2:0] SendCount_fast_chan=0;
 localparam fastusbpadding=3;

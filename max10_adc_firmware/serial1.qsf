@@ -115,6 +115,11 @@ set_global_assignment -name TIMING_ANALYZER_MULTICORNER_ANALYSIS ON
 set_global_assignment -name OPTIMIZATION_MODE "HIGH PERFORMANCE EFFORT"
 # state machines that find their way back from an illegal state (e.g. after the PLL lost lock) to their power-up state
 set_global_assignment -name SAFE_STATE_MACHINE ON
+# the ADC data are sampled in the I/O cells, so that when they are sampled doesn't change with placement (see serial1.sdc)
+set_instance_assignment -name FAST_INPUT_REGISTER ON -to din1*
+set_instance_assignment -name FAST_INPUT_REGISTER ON -to din2*
+set_instance_assignment -name FAST_INPUT_REGISTER ON -to din3*
+set_instance_assignment -name FAST_INPUT_REGISTER ON -to din4*
 set_location_assignment PIN_132 -to usb_wr
 set_location_assignment PIN_127 -to usb_txe_busy
 set_location_assignment PIN_134 -to usb_clk60
