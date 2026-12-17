@@ -29,7 +29,7 @@ set_global_assignment -entity "altera_onchip_flash" -library "ufmflash" -name IP
 set_global_assignment -entity "altera_onchip_flash" -library "ufmflash" -name IP_COMPONENT_PARAMETER "U0VDVE9SX0FDQ0VTU19NT0RF::UmVhZCBhbmQgd3JpdGUsUmVhZCBhbmQgd3JpdGUsUmVhZCBhbmQgd3JpdGUsUmVhZCBhbmQgd3JpdGUsUmVhZCBvbmx5::QWNjZXNzIE1vZGU="
 set_global_assignment -entity "altera_onchip_flash" -library "ufmflash" -name IP_COMPONENT_PARAMETER "aW5pdEZsYXNoQ29udGVudA==::ZmFsc2U=::SW5pdGlhbGl6ZSBmbGFzaCBjb250ZW50"
 set_global_assignment -entity "altera_onchip_flash" -library "ufmflash" -name IP_COMPONENT_PARAMETER "REVWSUNFX0ZBTUlMWQ==::TUFYIDEw::REVWSUNFX0ZBTUlMWQ=="
-set_global_assignment -entity "altera_onchip_flash" -library "ufmflash" -name IP_COMPONENT_PARAMETER "UEFSVF9OQU1F::MTBNMDhTQUUxNDRDOEdFUw==::UEFSVF9OQU1F"
+set_global_assignment -entity "altera_onchip_flash" -library "ufmflash" -name IP_COMPONENT_PARAMETER "UEFSVF9OQU1F::MTBNMDhTQUUxNDRDOEc=::UEFSVF9OQU1F"
 set_global_assignment -entity "altera_onchip_flash" -library "ufmflash" -name IP_COMPONENT_PARAMETER "QVVUT19DTE9DS19SQVRF::MA==::QVVUT19DTE9DS19SQVRF"
 set_global_assignment -entity "altera_onchip_flash" -library "ufmflash" -name IP_COMPONENT_PARAMETER "REVWSUNFX0lE::MDg=::REVWSUNFX0lE"
 set_global_assignment -entity "altera_onchip_flash" -library "ufmflash" -name IP_COMPONENT_PARAMETER "U0VDVE9SMV9TVEFSVF9BRERS::MA==::U0VDVE9SMV9TVEFSVF9BRERS"

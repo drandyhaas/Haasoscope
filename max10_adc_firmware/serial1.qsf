@@ -37,7 +37,7 @@
 
 
 set_global_assignment -name FAMILY "MAX 10"
-set_global_assignment -name DEVICE 10M08SAE144C8GES
+set_global_assignment -name DEVICE 10M08SAE144C8G
 set_global_assignment -name TOP_LEVEL_ENTITY serial1
 set_global_assignment -name ORIGINAL_QUARTUS_VERSION "13.0 SP1"
 set_global_assignment -name PROJECT_CREATION_TIME_DATE "17:22:48  SEPTEMBER 13, 2016"

@@ -25,7 +25,7 @@ module ufmflash (
 		.INIT_FILENAME                       (""),
 		.INIT_FILENAME_SIM                   (""),
 		.DEVICE_FAMILY                       ("MAX 10"),
-		.PART_NAME                           ("10M08SAE144C8GES"),
+		.PART_NAME                           ("10M08SAE144C8G"),
 		.DEVICE_ID                           ("08"),
 		.SECTOR1_START_ADDR                  (0),
 		.SECTOR1_END_ADDR                    (4095),
