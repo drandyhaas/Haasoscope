@@ -183,6 +183,15 @@ set_global_assignment -name VERILOG_FILE serialprocessor.v
 set_global_assignment -name VERILOG_FILE serialprocessor_slave.v
 set_global_assignment -name VERILOG_FILE screenwriter.v
 set_global_assignment -name VERILOG_FILE oledball.v
+set_global_assignment -name VERILOG_FILE flashupdate.v
+set_global_assignment -name QIP_FILE dualboot/dualboot.qip
+set_global_assignment -name QIP_FILE ufmflash/ufmflash.qip
+# Two configuration images in the flash (firmware 34+): image 0, the factory image, written only over JTAG, and image 1,
+# which updates over serial replace (see flashupdate.v). Both are compressed, and RAMs can't have initial contents.
+# This mode makes no .pof: makepof.tcl, after each compile, makes output_files/serial1.pof (both images, for JTAG) and
+# output_files/serial1_cfm1_auto.rpd (the image on its own, for updates over serial) with serial1.cof.
+set_global_assignment -name INTERNAL_FLASH_UPDATE_MODE "DUAL IMAGES"
+set_global_assignment -name POST_FLOW_SCRIPT_FILE "quartus_sh:makepof.tcl"
 set_global_assignment -name VHDL_FILE SSD1306.vhd
 set_global_assignment -name VHDL_FILE SPI.vhd
 set_global_assignment -name VHDL_FILE i2c_master.vhd

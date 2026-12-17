@@ -1363,6 +1363,8 @@
      <string>File</string>
     </property>
     <addaction name="actionRecord"/>
+    <addaction name="separator"/>
+    <addaction name="actionUpdate_firmware"/>
    </widget>
    <widget class="QMenu" name="menuCalibration">
     <property name="title">
@@ -1392,6 +1394,14 @@
   <action name="actionRecord">
    <property name="text">
     <string>Record to file</string>
+   </property>
+  </action>
+  <action name="actionUpdate_firmware">
+   <property name="text">
+    <string>Update firmware...</string>
+   </property>
+   <property name="toolTip">
+    <string>Write the firmware in max10_adc_firmware/output_files to the boards' flash over serial (firmware 34+)</string>
    </property>
   </action>
   <action name="actionRead_from_file">

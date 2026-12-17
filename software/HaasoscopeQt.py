@@ -97,6 +97,7 @@ class MainWindow(TemplateBaseClass):
         self.ui.actionOutput_clk_left.triggered.connect(self.actionOutput_clk_left)
         self.ui.actionAllow_same_chan_coin.triggered.connect(self.actionAllow_same_chan_coin)
         self.ui.actionDo_autocalibration.triggered.connect(self.actionDo_autocalibration)
+        self.ui.actionUpdate_firmware.triggered.connect(self.actionUpdate_firmware)
         self.ui.chanonCheck.stateChanged.connect(self.chanon)
         self.ui.slowchanonCheck.stateChanged.connect(self.slowchanon)
         self.ui.trigchanonCheck.stateChanged.connect(self.trigchanon)
@@ -304,6 +305,58 @@ class MainWindow(TemplateBaseClass):
     def actionDo_autocalibration(self):
         print("starting autocalibration")
         d.autocalibchannel=0
+
+    def actionUpdate_firmware(self):
+        # Write the firmware image that comes with this software (or one chosen) to the boards' flash over serial
+        # (firmware 34+; see libs/firmwareupdate.py), boot it, and keep it for power-ups once it runs. The boards'
+        # factory firmware stays as a fallback.
+        from libs import firmwareupdate
+        mb = QtWidgets.QMessageBox
+        if d.serport=="" or not hasattr(d,'ser'):
+            mb.information(self, "Update firmware", "No board is connected over serial."); return
+        if d.minfirmwareversion<34:
+            mb.information(self, "Update firmware", "The boards have firmware %d. Updates over serial need firmware "
+                "34 or later, flashed once over JTAG: max10_adc_firmware/output_files/serial1.pof (see commands.md)."
+                % d.minfirmwareversion); return
+        rpd = firmwareupdate.DEFAULT_RPD
+        if not os.path.exists(rpd):
+            rpd, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Firmware image", here, "Firmware images (*_cfm1_auto.rpd);;All files (*)")
+            if not rpd: return
+        built = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(rpd)))
+        n = HaasoscopeLibQt.num_board
+        if mb.question(self, "Update firmware", "Write the firmware in\n%s\n(built %s) to %s, now running firmware %d?\n\n"
+                "This takes about half a minute per board. The board's factory firmware stays in its flash as a fallback, "
+                "and is what it loads if the update is cancelled or fails. Afterwards, restart this software."
+                % (rpd, built, "the board" if n==1 else "the %d boards"%n, d.minfirmwareversion),
+                mb.Yes | mb.No, mb.No) != mb.Yes: return
+        if not d.paused: self.dostartstop()
+        progress = QtWidgets.QProgressDialog("Starting...", "Cancel", 0, 1000, self)
+        progress.setWindowTitle("Update firmware")
+        progress.setWindowModality(QtCore.Qt.WindowModal)
+        progress.setMinimumDuration(0)
+        progress.setAutoClose(False); progress.setAutoReset(False)
+        progress.show()
+        def onprogress(text, done, total):
+            progress.setLabelText(text)
+            progress.setValue(int(1000*done/max(total,1)))
+            QtWidgets.QApplication.processEvents()
+            return not progress.wasCanceled()
+        self._busy = True # (keep the timers' handlers off the serial port)
+        try:
+            versions = d.updatefirmware(rpd, onprogress)
+            ok, text = True, "Done: " + ", ".join("board %d now runs firmware %d" % bv for bv in versions.items()) + \
+                ".\n\nRestart this software to use it."
+        except firmwareupdate.UpdateError as e:
+            ok, text = False, "The update didn't finish: %s.\n\nRestart this software before going on." % e
+        except Exception as e:
+            traceback.print_exc()
+            ok, text = False, "The update failed: %s.\n\nRestart this software before going on." % e
+        finally:
+            self._busy = False
+            progress.close()
+        print("Update firmware:", text.replace("\n\n"," "))
+        (mb.information if ok else mb.warning)(self, "Update firmware", text)
+        self.ui.runButton.setEnabled(False) # (the boards need init again)
 
     def actionOutput_clk_left(self):
         d.toggle_clk_last()

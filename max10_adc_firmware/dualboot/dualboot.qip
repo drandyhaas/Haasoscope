@@ -1,0 +1,34 @@
+set_global_assignment -entity "dualboot" -library "dualboot" -name IP_TOOL_NAME "Qsys"
+set_global_assignment -entity "dualboot" -library "dualboot" -name IP_TOOL_VERSION "23.1"
+set_global_assignment -entity "dualboot" -library "dualboot" -name IP_TOOL_ENV "Qsys"
+set_global_assignment -entity "dualboot" -library "dualboot" -name IP_TARGETED_DEVICE_FAMILY "MAX 10"
+set_global_assignment -entity "dualboot" -library "dualboot" -name IP_GENERATED_DEVICE_FAMILY "{MAX 10}"
+set_global_assignment -entity "dualboot" -library "dualboot" -name IP_QSYS_MODE "UNKNOWN"
+set_global_assignment -name SYNTHESIS_ONLY_QIP ON
+set_global_assignment -entity "dualboot" -library "dualboot" -name IP_COMPONENT_NAME "ZHVhbGJvb3Q="
+set_global_assignment -entity "dualboot" -library "dualboot" -name IP_COMPONENT_DISPLAY_NAME "RHVhbCBDb25maWd1cmF0aW9uIEludGVsIEZQR0EgSVA="
+set_global_assignment -entity "dualboot" -library "dualboot" -name IP_COMPONENT_REPORT_HIERARCHY "Off"
+set_global_assignment -entity "dualboot" -library "dualboot" -name IP_COMPONENT_INTERNAL "Off"
+set_global_assignment -entity "dualboot" -library "dualboot" -name IP_COMPONENT_AUTHOR "QWx0ZXJhIENvcnBvcmF0aW9u"
+set_global_assignment -entity "dualboot" -library "dualboot" -name IP_COMPONENT_VERSION "MjMuMQ=="
+set_global_assignment -entity "dualboot" -library "dualboot" -name IP_COMPONENT_DESCRIPTION "QWx0ZXJhIER1YWwgQ29uZmlndXJhdGlvbiBhbGxvdyBjdXN0b21lcnMgdG8gcGVyZm9ybSBkZXNpZ24gdXBkYXRlLg=="
+set_global_assignment -entity "altera_dual_boot" -library "dualboot" -name IP_COMPONENT_NAME "YWx0ZXJhX2R1YWxfYm9vdA=="
+set_global_assignment -entity "altera_dual_boot" -library "dualboot" -name IP_COMPONENT_DISPLAY_NAME "RHVhbCBDb25maWd1cmF0aW9uIEludGVsIEZQR0EgSVA="
+set_global_assignment -entity "altera_dual_boot" -library "dualboot" -name IP_COMPONENT_REPORT_HIERARCHY "Off"
+set_global_assignment -entity "altera_dual_boot" -library "dualboot" -name IP_COMPONENT_INTERNAL "Off"
+set_global_assignment -entity "altera_dual_boot" -library "dualboot" -name IP_COMPONENT_AUTHOR "QWx0ZXJhIENvcnBvcmF0aW9u"
+set_global_assignment -entity "altera_dual_boot" -library "dualboot" -name IP_COMPONENT_VERSION "MjMuMQ=="
+set_global_assignment -entity "altera_dual_boot" -library "dualboot" -name IP_COMPONENT_DESCRIPTION "QWx0ZXJhIER1YWwgQ29uZmlndXJhdGlvbiBhbGxvdyBjdXN0b21lcnMgdG8gcGVyZm9ybSBkZXNpZ24gdXBkYXRlLg=="
+set_global_assignment -entity "altera_dual_boot" -library "dualboot" -name IP_COMPONENT_PARAMETER "SU5URU5ERURfREVWSUNFX0ZBTUlMWQ==::TUFYIDEw::RGV2aWNlIGZhbWlseQ=="
+set_global_assignment -entity "altera_dual_boot" -library "dualboot" -name IP_COMPONENT_PARAMETER "Q0xPQ0tfRlJFUVVFTkNZ::NTAuMA==::Q2xvY2sgZnJlcXVlbmN5"
+set_global_assignment -entity "altera_dual_boot" -library "dualboot" -name IP_COMPONENT_PARAMETER "Q09ORklHX0NZQ0xF::MTg=::Q09ORklHX0NZQ0xF"
+set_global_assignment -entity "altera_dual_boot" -library "dualboot" -name IP_COMPONENT_PARAMETER "UkVTRVRfVElNRVJfQ1lDTEU=::MjY=::UkVTRVRfVElNRVJfQ1lDTEU="
+
+set_global_assignment -library "dualboot" -name VERILOG_FILE [file join $::quartus(qip_path) "dualboot.v"]
+set_global_assignment -library "dualboot" -name VERILOG_FILE [file join $::quartus(qip_path) "submodules/altera_dual_boot.v"]
+set_global_assignment -library "dualboot" -name VERILOG_FILE [file join $::quartus(qip_path) "submodules/rtl/alt_dual_boot_avmm.v"]
+set_global_assignment -library "dualboot" -name VERILOG_FILE [file join $::quartus(qip_path) "submodules/rtl/alt_dual_boot.v"]
+
+set_global_assignment -entity "altera_dual_boot" -library "dualboot" -name IP_TOOL_NAME "altera_dual_boot"
+set_global_assignment -entity "altera_dual_boot" -library "dualboot" -name IP_TOOL_VERSION "23.1"
+set_global_assignment -entity "altera_dual_boot" -library "dualboot" -name IP_TOOL_ENV "Qsys"

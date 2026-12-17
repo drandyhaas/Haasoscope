@@ -17,6 +17,12 @@ usage: python host_check.py
   usb2      which USB2 mode the library picks: fast when a hat can do it, else slow on the hat's serial port (not on a
             HaasoscopePro's FT232H), none when there's no hat; ports set by hand are used as they are; and going from
             fast to slow releases the fast connections and takes the hats' serial ports.
+  update    (firmware 34+) firmware updates over serial (libs/firmwareupdate.py), with a fake chain of boards that
+            follows the firmware's commands 160-164: the image is written in the order the board's factory image
+            shows, read back, booted, and kept for power-ups (the marker) only once it runs; words lost on the way are
+            written again, a wrong one makes it erase and start again; an image that doesn't load, a file that
+            isn't an image, firmware before 34 and a cancel all stop it with the marker clear; going back to the
+            factory image; and the library's flags match the rebooted boards.
 """
 import os, sys, io, contextlib
 import numpy as np
@@ -190,6 +196,137 @@ check(L.ishaasoscopehat(b'Haasoscope USB2') and not L.ishaasoscopehat('Haasoscop
       'a hat by its description, not a HaasoscopePro')
 check(L.ftdidescription({'': '', 'A': 'x', 'FT9OSK9J_v1.10': 'p'}, 'FT9OSK9J_V1') == 'p' and L.ftdidescription({'': '', 'A': 'x'}, 'AB12') == '',
       "serial numbers matched in full or by 8+ characters (Windows cuts them short), not by an empty or 1-letter one")
+
+print('update:')
+import libs.firmwareupdate as fu
+class FakeTime: # (so waits and timeouts take no real time)
+    t = 0.
+    def time(self): return self.t
+    def sleep(self, s): self.t += s
+fu.time = FakeTime()
+HEADER = bytes.fromhex("50ff47ff4dff49c243ff42fbe30c6e00")
+class FakeBoards:
+    # Boards with firmware 34+, as seen over serial: the byte stream is taken command by command as the firmware does
+    # (serialprocessor.v), with the flash as the On-Chip Flash IP has it (a write only clears bits; an erase sets a
+    # sector to all 1s; image 0 is read-only). order: how this board's flash holds the .rpd's bytes. Faults: dropevery
+    # (every so many 162s is lost), corrupt (the word at that address is written wrong, once), badimage (image 1 won't
+    # load), oldfirmware (no answer to 160-164).
+    def __init__(self, n=1, order=((0,1,2,3), True), newversion=35, dropevery=0, corrupt=None, badimage=False, oldfirmware=False):
+        self.timeout = 0.1; self.out = bytearray(); self.pending = bytearray()
+        self.order, self.newversion, self.dropevery, self.corrupt = order, newversion, dropevery, corrupt
+        self.badimage, self.oldfirmware = badimage, oldfirmware
+        self.boards = []
+        for b in range(n):
+            fl = np.full(fu.NWORDS, 0xffffffff, dtype=np.uint32)
+            fl[fu.IMAGE0:fu.IMAGE0+4] = fu.towords(HEADER, order)
+            self.boards.append(dict(flash=fl, msm=0b0010, wrok=0, wrbad=0, version=34, erases=0))
+        self.active = 0; self.n162 = 0; self.expected = None
+    def write(self, b): self.pending += bytes(b); self.process()
+    def read(self, n):
+        if not self.out: fu.time.t += 0.01
+        r = bytes(self.out[:n]); del self.out[:n]; return r
+    def reset_input_buffer(self): self.out.clear()
+    def reply(self, b):
+        if not self.oldfirmware: self.out += bytes(b)
+    def process(self):
+        p = self.pending
+        while p:
+            c = p[0]; B = self.boards[self.active] if self.active < len(self.boards) else None
+            need = {53: 2, 50: 2, 52: 2, 161: 3, 162: 18, 163: 5, 164: 3}.get(c, 1)
+            if c == 162:
+                for k in range(1, min(len(p), 18)):
+                    if p[k] >> 4 != 4: # (a byte lost: the frame is dropped, and this byte taken as a command)
+                        if B: B['wrbad'] += 1
+                        del p[:k]; break
+                else:
+                    if len(p) < 18: return
+                    self.do162(B, p[1:18]); del p[:18]
+                continue
+            if len(p) < need: return
+            a = p[:need]; del p[:need]
+            if c == 53: self.active = a[1]
+            elif c == 147: self.out += bytes([B['version']])
+            elif self.oldfirmware or B is None or c not in (160, 161, 163, 164): pass
+            elif c == 160:
+                s = bytes([1, 0x80 | (0x40 if B['flash'][0] == fu.MARKER else 0) | B['msm'], 0, 0, 0, 0x1c, 1,
+                           B['wrok'] & 255, B['wrok'] >> 8, B['wrbad'] & 255, B['wrbad'] >> 8, 0])
+                self.reply(s + (sum(s) & 0xffff).to_bytes(2, 'little'))
+            elif c == 161:
+                s = a[1]
+                if a[2] != 255 - s or not 1 <= s <= 4: self.reply([2]); continue
+                lo, hi = {1: (0, 4096), 2: (4096, 8192), 3: (8192, 29184), 4: (29184, 44032)}[s]
+                B['flash'][lo:hi] = 0xffffffff; B['erases'] += 1; self.reply([1])
+            elif c == 163:
+                addr = (a[1] & 1) << 16 | a[2] << 8 | a[3]; n = a[4] if 1 <= a[4] <= 64 else 64
+                w = B['flash'][addr:addr+n].astype('<u4').tobytes()
+                self.reply(w + (sum(w) & 0xffff).to_bytes(2, 'little'))
+            elif c == 164 and a[2] == 255 - a[1] and a[1] <= 1:
+                img1 = a[1] == 1 or B['flash'][0] == fu.MARKER # (image 0 boots image 1 when the marker is set)
+                ok = not self.badimage and self.expected is not None and np.array_equal(B['flash'][fu.IMAGE1:fu.IMAGE1+fu.IMAGEWORDS], self.expected)
+                B['msm'] = (0b0100 if ok else 0b0101) if img1 else 0b0010
+                if B['msm'] == 0b0100: B['version'] = self.newversion
+                B['wrok'] = B['wrbad'] = 0
+                self.out.clear()
+    def do162(self, B, nib):
+        if B is None or self.oldfirmware: return
+        v = [x & 15 for x in nib]; s1 = s2 = 0
+        for x in v[:13]: s1 = (s1 + x) & 255; s2 = (s2 + s1) & 255
+        addr = int(''.join('%x' % x for x in v[:5]), 16); word = int(''.join('%x' % x for x in v[5:13]), 16)
+        self.n162 += 1
+        if self.dropevery and self.n162 % self.dropevery == 0: return # (sent while the flash was still writing)
+        if (s2 << 8 | s1) != int(''.join('%x' % x for x in v[13:]), 16) or addr >= fu.IMAGE0: B['wrbad'] += 1; return
+        if self.corrupt == addr: word &= 0xfffffff0; self.corrupt = None
+        B['flash'][addr] &= word; B['wrok'] += 1
+
+rng = np.random.default_rng(1)
+img = bytearray(b'\xff' * (fu.IMAGEWORDS*4)); img[:16] = HEADER
+body = rng.integers(0, 256, 6000, dtype=np.uint8).tobytes(); img[16:16+len(body)] = body; img = bytes(img)
+logs = []
+def run(fake, data=img, boards=None, progress=None):
+    fake.expected = fu.towords(data, fake.order)
+    logs.clear()
+    try: return fu.update(fake, len(fake.boards), data, boards, progress, log=logs.append), None
+    except fu.UpdateError as e: return None, str(e)
+
+for order in (((3,2,1,0), True), ((0,1,2,3), True), ((1,0,3,2), False)): # (the first is the boards')
+    f = FakeBoards(order=order); v, err = run(f)
+    B = f.boards[0]
+    check(v == {0: 35} and err is None and np.array_equal(B['flash'][fu.IMAGE1:fu.IMAGE1+fu.IMAGEWORDS], f.expected)
+          and B['flash'][0] == fu.MARKER and B['msm'] == 0b0100, f'update with the flash order {order}: {v} {err}')
+f = FakeBoards(dropevery=97); v, err = run(f)
+check(v == {0: 35} and any('still blank' in l for l in logs) and f.boards[0]['erases'] == 3,
+      f'words lost on the way are written again, without erasing again: {v} {err} {f.boards[0]["erases"]} erases')
+f = FakeBoards(corrupt=fu.IMAGE1 + 1); v, err = run(f)
+check(v == {0: 35} and f.boards[0]['erases'] == 5, f'a word written wrong: erased and written again: {v} {err} {f.boards[0]["erases"]} erases')
+f = FakeBoards(badimage=True); v, err = run(f)
+check(v is None and "didn't start" in err and f.boards[0]['flash'][0] == 0xffffffff and f.boards[0]['msm'] == 0b0101,
+      f'an image that does not load: stopped, the marker clear: {err}')
+f = FakeBoards(); f.boards[0]['flash'][0] = fu.MARKER
+bad = bytearray(img); bad[4] ^= 0xff; v, err = run(f, bytes(bad))
+check(v is None and "doesn't start as" in err and f.boards[0]['erases'] == 0 and f.boards[0]['flash'][0] == fu.MARKER,
+      f'a file that is not an image: refused before anything is erased: {err}')
+f = FakeBoards(oldfirmware=True); v, err = run(f)
+check(v is None and 'firmware 34+' in err and f.boards[0]['erases'] == 0, f'firmware before 34: refused: {err}')
+f = FakeBoards(); f.boards[0]['flash'][0] = fu.MARKER
+v, err = run(f, progress=lambda t, d, n: not t.endswith('Writing') or d < 1000)
+check(v is None and 'cancelled' in err and f.boards[0]['flash'][0] == 0xffffffff and f.boards[0]['msm'] == 0b0010,
+      f'cancelled: stopped, the marker clear, no reboot: {err}')
+try: fu.readrpd(__file__); short = False
+except fu.UpdateError: short = True
+check(short, 'a file of the wrong size is refused')
+f = FakeBoards(n=2); v, err = run(f)
+check(v == {0: 35, 1: 35} and all(B['flash'][0] == fu.MARKER for B in f.boards), f'two boards: {v} {err}')
+f = FakeBoards(); run(f); vf = fu.factory(f, 1, 0, log=logs.append)
+check(vf == 35 and f.boards[0]['flash'][0] == 0xffffffff and f.boards[0]['msm'] == 0b0010,
+      'back to the factory image: the marker cleared, rebooted into image 0 (the fake keeps the version)')
+d = scope(34); d.ser = FakeBoards(); d.dohighres = True; d.dofastusb = True
+d.drain_serial = lambda *a: None; d.waitforboardidle = lambda: None
+import tempfile
+with tempfile.NamedTemporaryFile(suffix='.rpd', delete=False) as t: t.write(img)
+d.ser.expected = fu.towords(img, d.ser.order)
+with contextlib.redirect_stdout(io.StringIO()): v = d.updatefirmware(t.name)
+os.unlink(t.name)
+check(v == {0: 35} and not d.dohighres and not d.dofastusb, f"the library's updatefirmware, and its flags as a rebooted board's: {v}")
 
 print('all checks OK' if nfail == 0 else f'{nfail} checks FAILED')
 sys.exit(1 if nfail else 0)

@@ -131,8 +131,36 @@ clock_in, clk_adc, pll_locked);
 	LOCKIN1=18,LOCKIN2=19,LOCKIN3=20,LOCKINWRITE1=21,LOCKINWRITE2=22,
 	SETTINGS1=23, SETTINGS2=29,
 	WRITE_USB_EXT1=24, WRITE_USB_EXT2=25, WRITE_USB_EXT3=26, WRITE_USB_EXT4=27, WRITE_USB_EXT5=28,
-	PLLCLOCK=30;
-  reg[4:0] state,i2cstate;
+	PLLCLOCK=30,
+	FLASHRX=31, FLASHGO=32, FLASHWAIT=33, FLASHRD1=34, FLASHRD2=35, FLASHRD3=36, FLASHRD4=37, FLASHSUM1=38, FLASHSUM2=39,
+	FLASHST1=40, FLASHST2=41;
+  reg[5:0] state;
+  reg[4:0] i2cstate;
+
+  // Firmware updates (160-164, firmware 34+): the board's flash and the choice of image at start-up are in
+  // flashupdate.v; these are the commands' state. They act on the active board (the others pass them on).
+  localparam FL_READ=3'd1, FL_WRITE=3'd2, FL_ERASE=3'd3, FL_REBOOT=3'd4;
+  reg flgo=0;              // (one clock) start the operation in flop and fladdr (and the word in flframe, to write)
+  reg [2:0] flop=0;
+  reg [16:0] fladdr=0;
+  wire flbusy, flok, flmarker, flstarted;
+  wire [31:0] flrdata;
+  wire [3:0] flmsm;
+  wire [7:0] flprev1, flprev2;
+  wire [1:0] flinreg;
+  wire [9:0] flcsr;
+  reg [67:0] flframe=0;    // 162's 17 nibbles: the address (20 bits), the word (32), and their Fletcher sum (16)
+  reg [4:0] flnib=0;
+  reg [7:0] fls1=0, fls2=0; // (the Fletcher sum of the nibbles so far)
+  reg [15:0] flwrok=0;     // words written (and the flash said so), since power-up
+  reg [15:0] flwrbad=0;    // 162s refused: a nibble lost, a wrong sum, or an address that isn't writable
+  reg [7:0] flwrfail=0;    // writes the flash said failed (stops at 255)
+  reg [1:0] flerase=0;     // the last erase: 0 none, 1 worked, 2 failed
+  reg [6:0] flnwords=0;    // 163: words still to send
+  // (flashupdate holds the word read in flrdata, and finishes each operation, or gives up, within a second)
+  flashupdate flashupdate1(.clk(clk), .run(!pll_lost), .go(flgo), .op(flop), .addr(fladdr), .wdata(flframe[47:16]),
+    .busy(flbusy), .rdata(flrdata), .ok(flok), .msm_now(flmsm), .prev1(flprev1), .prev2(flprev2), .inreg(flinreg),
+    .markerok(flmarker), .started(flstarted), .csrstat(flcsr));
 
   reg [7:0] myid;
   assign imthefirst = (myid==0);
@@ -398,6 +426,7 @@ clock_in, clk_adc, pll_locked);
 //	assign offset[3] = (PWMoffset3 > pwmcounter);  // comparators
   
   always @(posedge clk) begin
+    flgo<=0; // (a one-clock pulse, from the states below; non-blocking, as flashupdate reads it)
     usb_txe_not_busy_s <= ~usb_txe_busy; usb_txe_not_busy <= usb_txe_not_busy_s;
     usback_s <= {usback_s[0], usback}; // (the fast USB2 writer's acknowledge, synchronized to clk)
     // Idle-gap detector (equivalent to the UART's RxD_endofpacket, derived here from
@@ -1071,7 +1100,7 @@ clock_in, clk_adc, pll_locked);
 				end
 				else begin
 					ioCountToSend = 1;
-					data[0]=33; // this is the firmware version (28: 147 also resets the gain relays, SPI writes queued, slow ADC readout fixed, ext trigger delays up to 31, 4-channel coincidence; 29: 121/122 clamp their whole argument, USB2 hat write line idle from power-up, spare pins locked; 30: idle state machines while the PLL is unlocked, safe state machines, cleaner clock crossings; 31: ADC data captured in the I/O registers, narrower counters, 9x9 lock-in multiplies, 156 clock check; 32: a command ends the wait for a trigger, lock-in over the event's samples in 3 ms with a checksum, 157 settings readback, arguments checked, the ADCs off at startup; 33: trigger board support removed (trigout[0] pulses on each trigger in noselftrig mode too), OLED columns updated with the trigger anywhere in memory and drawn as they're read out (1,282 fewer LEs), pong start screen, fast USB2 events handed over with a request/acknowledge toggle, fast USB2 registers next to their pins)
+					data[0]=34; // this is the firmware version (28: 147 also resets the gain relays, SPI writes queued, slow ADC readout fixed, ext trigger delays up to 31, 4-channel coincidence; 29: 121/122 clamp their whole argument, USB2 hat write line idle from power-up, spare pins locked; 30: idle state machines while the PLL is unlocked, safe state machines, cleaner clock crossings; 31: ADC data captured in the I/O registers, narrower counters, 9x9 lock-in multiplies, 156 clock check; 32: a command ends the wait for a trigger, lock-in over the event's samples in 3 ms with a checksum, 157 settings readback, arguments checked, the ADCs off at startup; 33: trigger board support removed (trigout[0] pulses on each trigger in noselftrig mode too), OLED columns updated with the trigger anywhere in memory and drawn as they're read out (1,282 fewer LEs), pong start screen, fast USB2 events handed over with a request/acknowledge toggle, fast USB2 registers next to their pins; 34: firmware updates over serial, 160-164, with the factory image kept as a fallback)
 					state=WRITE1;
 				end
 				
@@ -1205,6 +1234,61 @@ clock_in, clk_adc, pll_locked);
 				state=READ;
 			end
 
+			// Firmware updates (firmware 34+; see flashupdate.v and commands.md). The active board acts on them; the
+			// others pass them on, like the board's replies.
+			else if (readdata==160) begin // the updater's status: 12 bytes, then their 16-bit sum
+				if (serial_passthrough) begin
+					comdata=readdata;
+					newcomdata=1; //pass it on
+					state=READ;
+				end
+				else begin
+					ioCount=0;
+					evsum=0;
+					state=FLASHST1;
+				end
+			end
+			else if (readdata==161 || readdata==164) begin // erase a sector (1-4) / reboot into an image (0 or 1): the
+				byteswanted=2;                               // number, then 255 minus it (a garbled byte can't do either)
+				comdata=readdata;
+				newcomdata=1; //pass it on
+				if (bytesread<byteswanted) state=READMORE;
+				else if (serial_passthrough) state=READ;
+				else if (extradata[1]!=~extradata[0]) begin
+					if (readdata==161) begin data[0]=8'd2; ioCount=0; ioCountToSend=1; state=WRITE1; end // (refused)
+					else state=READ;
+				end
+				else if (readdata==161) begin
+					if (extradata[0]>=1 && extradata[0]<=4) begin
+						flop=FL_ERASE; fladdr={14'd0, extradata[0][2:0]}; flgo<=1; state=FLASHWAIT;
+					end
+					else begin data[0]=8'd2; ioCount=0; ioCountToSend=1; state=WRITE1; end
+				end
+				else begin
+					if (extradata[0]<=1) begin flop=FL_REBOOT; fladdr={16'd0, extradata[0][0]}; flgo<=1; state=FLASHWAIT; end
+					else state=READ;
+				end
+			end
+			else if (readdata==162) begin // write a word: 17 bytes follow (see FLASHRX)
+				comdata=readdata;
+				newcomdata=1; //pass it on
+				flnib=0; fls1=0; fls2=0;
+				state=FLASHRX;
+			end
+			else if (readdata==163) begin // read words: the first's address (3 bytes, high first), and how many (1-64)
+				byteswanted=4;
+				comdata=readdata;
+				newcomdata=1; //pass it on
+				if (bytesread<byteswanted) state=READMORE;
+				else if (serial_passthrough) state=READ;
+				else begin
+					fladdr={extradata[0][0], extradata[1], extradata[2]};
+					flnwords=(extradata[3]==0 || extradata[3]>64) ? 7'd64 : extradata[3][6:0];
+					evsum=0;
+					state=FLASHRD1;
+				end
+			end
+
 			else state=READ; // if we got some other command, just ignore it
 			// Pass each byte on once. A command with arguments comes through here twice; the second time, READMORE has
 			// just passed its last argument byte on, so it doesn't pass its own byte on again: newcomdata stayed high
@@ -1213,6 +1297,130 @@ clock_in, clk_adc, pll_locked);
 			if (bytesread!=0) newcomdata=0;
       end
 		
+		// 162's 17 bytes, each 64-79 carrying 4 bits (high first): the word address (5), the word (8), then the Fletcher
+		// sum of those 13 nibbles (s2 then s1, 8 bits each; s1 sums the nibbles, s2 sums s1 after each). 64-79 aren't
+		// commands, so if the 162 is lost its bytes do nothing, and a lost byte here only loses this word: the host
+		// reads the flash back. (The host follows each 162 with bytes 40, which do nothing, while the flash writes.)
+		FLASHRX: begin
+			newcomdata=0;
+			if (rxReady) begin
+				if (rxData[7:4]==4'h4) begin
+					comdata=rxData;
+					newcomdata=1; //pass it on
+					flframe={flframe[63:0], rxData[3:0]};
+					if (flnib<13) begin fls1=fls1+rxData[3:0]; fls2=fls2+fls1; end
+					flnib=flnib+1'b1;
+					if (flnib==17) state=FLASHGO;
+				end
+				else begin // a byte was lost: drop the word, and take this byte as a command
+					if (!serial_passthrough) flwrbad=flwrbad+1'b1;
+					rxpenddata=rxData; rxpend=1;
+					state=READ;
+				end
+			end
+			else if (rxgapcounter>=READMORE_IDLE_TIMEOUT) begin
+				if (!serial_passthrough) flwrbad=flwrbad+1'b1;
+				state=READ;
+			end
+		end
+		FLASHGO: begin
+			if (serial_passthrough) state=READ;
+			else if (flframe[15:0]=={fls2, fls1} && flframe[67:48]<20'd44032) begin // (image 0 isn't writable)
+				flop=FL_WRITE; fladdr=flframe[64:48]; flgo<=1; // (flframe[47:16], the word, stays until it's written)
+				state=FLASHWAIT;
+			end
+			else begin flwrbad=flwrbad+1'b1; state=READ; end
+		end
+		FLASHWAIT: begin // until the operation is done: a write takes up to 305 us, an erase up to 350 ms (bytes that
+			if (!flbusy) begin // come meanwhile are dropped: the host waits)
+				if (flop==FL_WRITE) begin
+					if (flok) flwrok=flwrok+1'b1;
+					else if (flwrfail!=8'hff) flwrfail=flwrfail+1'b1;
+					state=READ;
+				end
+				else if (flop==FL_ERASE) begin // the reply: 1 erased, 0 failed
+					flerase = flok ? 2'd1 : 2'd2;
+					data[0]={7'd0, flok}; ioCount=0; ioCountToSend=1; state=WRITE1;
+				end
+				else state=READ; // (a reboot that didn't happen)
+			end
+		end
+		// 163: the words, 4 bytes each (low byte first), then the 16-bit sum of the bytes (low byte first)
+		FLASHRD1: begin
+			flop=FL_READ; flgo<=1;
+			state=FLASHRD2;
+		end
+		FLASHRD2: begin
+			if (!flbusy) begin ioCount=0; state=FLASHRD3; end
+		end
+		FLASHRD3: begin
+			if (!txBusy) begin
+				case (ioCount[1:0])
+					2'd0: txData=flrdata[7:0];
+					2'd1: txData=flrdata[15:8];
+					2'd2: txData=flrdata[23:16];
+					default: txData=flrdata[31:24];
+				endcase
+				evsum=evsum+txData;
+				txStart=1;
+				state=FLASHRD4;
+			end
+		end
+		FLASHRD4: begin
+			txStart=0;
+			if (ioCount!=3) begin ioCount=ioCount+1'b1; state=FLASHRD3; end
+			else begin
+				fladdr=fladdr+1'b1;
+				flnwords=flnwords-1'b1;
+				if (flnwords!=0) state=FLASHRD1;
+				else begin ioCount=0; state=FLASHSUM1; end
+			end
+		end
+		FLASHSUM1: begin
+			if (!txBusy) begin
+				txData = ioCount[0] ? evsum[15:8] : evsum[7:0];
+				txStart=1;
+				state=FLASHSUM2;
+			end
+		end
+		FLASHSUM2: begin
+			txStart=0;
+			if (ioCount==0) begin ioCount=1; state=FLASHSUM1; end
+			else state=READ;
+		end
+		// 160: the updater's status (see commands.md), then the 16-bit sum of the 12 bytes (low byte first)
+		FLASHST1: begin
+			if (!txBusy) begin
+				case (ioCount)
+					0: txData = 8'd1; // (the updater's version)
+					1: txData = {flstarted, flmarker, 2'b00, flmsm};
+					2: txData = flprev1;
+					3: txData = flprev2;
+					4: txData = {6'd0, flinreg};
+					5: txData = flcsr[7:0];
+					6: txData = {6'd0, flerase};
+					7: txData = flwrok[7:0];
+					8: txData = flwrok[15:8];
+					9: txData = flwrbad[7:0];
+					10: txData = flwrbad[15:8];
+					11: txData = flwrfail;
+					12: txData = evsum[7:0];
+					default: txData = evsum[15:8];
+				endcase
+				if (ioCount<12) evsum = evsum + txData;
+				txStart = 1;
+				state = FLASHST2;
+			end
+		end
+		FLASHST2: begin
+			txStart = 0;
+			if (ioCount<13) begin
+				ioCount = ioCount + 1;
+				state = FLASHST1;
+			end
+			else state = READ;
+		end
+
 		PLLCLOCK: begin // to step the clock phase, you have to toggle scanclk a few times
 			pllclock_counter=pllclock_counter+1;
 			if (pllclock_counter[4]) begin

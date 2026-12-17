@@ -11,6 +11,9 @@ usage: python gui_check.py PORT
 - Recording to file (h5, then csv) while the timebase, oversampling and resampling change: the times saved for each
   event (in ns) are its own, and match the sample periods saved with it. Zooming in (a negative downsample, display
   only) changes nothing in the file.
+- File > Update firmware (with the flash writing stood in for, and the dialogs answered): it pauses acquisition, keeps
+  the timers off the serial port while it runs, shows the progress, and then the outcome (done, or the error), and
+  leaves the run button off (the boards need init again). With firmware before 34 it only says what's needed.
 - The once-a-second info panel updates; after a (simulated) serial error the GUI quits with exit code 1.
 Only serial readout: USB2 ports are not opened.
 """
@@ -126,6 +129,37 @@ def exec_(app):
         nover = sum(1 for chans in ev.values() if 2 not in chans)
         check(bad == 0 and nover > 0, f'csv: {len(ev)} events ({nover} with channel 0 oversampled); wrong sample periods: {bad}')
         os.chdir(sw); shutil.rmtree(st['dir'], ignore_errors=True)
+        updatefw()
+    def updatefw():
+        print('update firmware:')
+        from libs import firmwareupdate as fu
+        mb, fd = QtWidgets.QMessageBox, QtWidgets.QFileDialog
+        orig = (mb.question, mb.information, mb.warning, fd.getOpenFileName, d.updatefirmware)
+        seen, calls = [], []
+        mb.question = lambda *a, **k: (seen.append(('q', a[2])), mb.Yes)[1]
+        mb.information = lambda *a, **k: seen.append(('i', a[2]))
+        mb.warning = lambda *a, **k: seen.append(('w', a[2]))
+        fd.getOpenFileName = lambda *a, **k: (fu.DEFAULT_RPD, '')
+        def fake(rpd, progress):
+            calls.append((rpd, d.paused, win._busy, all(progress('Board 0: Writing', i, 4) for i in range(5))))
+            return {0: 99}
+        d.updatefirmware = fake
+        ui.actionUpdate_firmware.trigger()
+        if d.minfirmwareversion < 34:
+            check(not calls and any(k == 'i' and 'firmware 34' in t for k, t in seen), f'firmware {d.minfirmwareversion}: only says what is needed: {seen}')
+        else:
+            check(len(calls) == 1 and calls[0][1:] == (True, True, True) and any(k == 'q' for k, t in seen)
+                  and any(k == 'i' and 'now runs firmware 99' in t for k, t in seen) and not ui.runButton.isEnabled()
+                  and not win._busy and not win.timer.isActive(),
+                  f'asked, paused, timers kept off the port, progress shown, then done and the run button off: {calls} {[k for k, t in seen]}')
+            seen.clear()
+            def failing(rpd, progress): progress('Board 0: erasing', 0, 1); raise fu.UpdateError('board 0: a test failure')
+            d.updatefirmware = failing
+            ui.actionUpdate_firmware.trigger()
+            check(any(k == 'w' and 'a test failure' in t for k, t in seen) and not win._busy, f'a failed update: the error shown {seen[-1:]}')
+        mb.question, mb.information, mb.warning, fd.getOpenFileName, d.updatefirmware = orig
+        ui.runButton.setEnabled(True)
+        if d.paused: win.dostartstop() # (nothing was written: carry on)
         panel()
     def panel():
         st['panel'] = 0; st['t0'] = time.time(); st['n0'] = win.nevents

@@ -680,6 +680,24 @@ class Haasoscope():
             bad = self.badchips()
             if bad: print("WARNING: still not as set up:", "; ".join(bad), "- try cycling the board's power")
         return not bad
+
+    def updatefirmware(self, rpd=None, progress=None):
+        # (firmware 34+) Write a new firmware image to each board's flash over serial, boot it, and keep it for
+        # power-ups once it runs; the factory image stays as a fallback (see libs/firmwareupdate.py). rpd: the image,
+        # max10_adc_firmware/output_files/serial1_cfm1_auto.rpd by default. progress(text, done, total) is called as it
+        # goes; returning False cancels. Returns {board: new firmware version}, or raises firmwareupdate.UpdateError.
+        # The boards then need init again: restart the software.
+        from libs import firmwareupdate
+        data = firmwareupdate.readrpd(rpd or firmwareupdate.DEFAULT_RPD)
+        self.waitforboardidle() # (a board waiting for a trigger: see waitforboardidle)
+        self.drain_serial()
+        rebooted = set()
+        try: return firmwareupdate.update(self.ser, num_board, data, progress=progress, rebooted=rebooted)
+        finally:
+            self.drain_serial()
+            if rebooted: # (those boards started again with every mode off, as at power-up: cleanup mustn't toggle them on)
+                self.dousb = self.noselftrig = self.autorearm = self.dohighres = self.useexttrig = False
+                self.dologicanalyzer = self.dofastusb = self.checkfastusbwriting = False
             
     def setdac(self,chan,val,board):        
         if chan==0: c="50"
