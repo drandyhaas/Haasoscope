@@ -155,6 +155,22 @@ module tb;
 		else $display("   taken in %0d us", ttake/1000);
 		if (last) sendbyte(21); // (not the last again)
 	end endtask
+	// As tests/hat_stress.py: batches of settings, each ending in a 157, all written to the hat at once (on a board that
+	// isn't the last, so it takes them as it passes them on): every answer whole, with the batch's last threshold.
+	integer sb, sk, sm, nans, nbad, seed=7; reg [7:0] want [0:255]; reg [7:0] tv;
+	task stress_hat(input integer nbatch, input [8*30-1:0] what); begin
+		base=ntx; nans=0;
+		for (sb=0; sb<nbatch; sb=sb+1) begin
+			sm = 1 + ({$random(seed)} % 12);
+			for (sk=0; sk<sm; sk=sk+1) begin tv = 1 + ({$random(seed)} % 250); hatcmd(127); hatcmd(tv); end
+			hatcmd(157); want[nans]=tv; nans=nans+1;
+			if ({$random(seed)} % 4 == 0) begin hatcmd(157); want[nans]=tv; nans=nans+1; end
+		end
+		waithat(base+26*nans, 8000000);
+		nbad=0; for (sk=0; sk<nans; sk=sk+1) if (!(hsum16(base+26*sk,24)==(txq[base+26*sk+24]|(txq[base+26*sk+25]<<8)) && txq[base+26*sk+1]==want[sk])) nbad=nbad+1;
+		check({what, ": batches of settings and 157s, all at once: every answer whole and right"}, ntx==base+26*nans && nbad==0);
+		$display("   %0d answers (%0d bytes of %0d), %0d wrong", nans, ntx-base, 26*nans, nbad);
+	end endtask
 	task version_hat; begin
 		base=ntx; sbase=nsrx; s0=nsiwu; hatcmd(147); waithat(base+1, 20000);
 		check("147 to the hat: the version back from the hat, nothing over serial", ntx==base+1 && txq[base]==VERSION && nsrx==sbase);
@@ -207,6 +223,7 @@ module tb;
 		backtoback_hat;
 		burst_hat(0);
 		burst_hat(1);
+		stress_hat(40, "slow");
 		base=ntx; hatcmd(161); hatcmd(3); hatcmd(252); waithat(base+1, 300000);
 		check("161 to the hat: erase sector 3 replies 1", ntx==base+1 && txq[base]==1);
 		flash_hat(17'd8192, 32'h12345678);
@@ -229,9 +246,11 @@ module tb;
 		backtoback_hat;
 		burst_hat(0);
 		burst_hat(1);
+		stress_hat(40, "fast");
 		flash_hat(17'd8300, 32'h0badcafe);
 		txstall=1;
 		backtoback_hat;
+		stress_hat(40, "fast, TXE# high at times");
 		// a fast USB2 event: 4 channels of 16 samples and 3 padding bytes each
 		hatcmd(122); hatcmd(0); hatcmd(16); hatcmd(137); hatcmd(58); // (16 samples again: 147 resets it; USB2 on, fast)
 		ext_data_ready=1; base=ntx; hatcmd(10); waithat(base+80, 200000); ext_data_ready=0;
