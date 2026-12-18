@@ -487,6 +487,14 @@ for n in (2, 3):
           f'none splits a command: {None not in cs}; every board took the last {[B["thresh"] for B in c.b]}; the 162 frames unpaced')
 c = FakeChain(1); c.hats = [LogHat(c, 0)]; link = HL.HatLink(c.hats); link.write(burst)
 check(len(c.hats[0].log) == 1 and c.b[0]['thresh'] == 201, f'one board: the burst in one write ({len(c.hats[0].log)})')
+for fw in (37, 38): # (init's setup for the boards' versions: the pacing only before firmware 38)
+    d = scope(fw); c = FakeChain(2); d.ser = HL.HatLink(c.hats); d.hatlink = True
+    with contextlib.redirect_stdout(io.StringIO()): d.oldfirmwaresetup()
+    check(d.ser.pace == (fw < 38), f'2 boards, firmware {fw}: the pacing to board 0\'s hat {"on" if d.ser.pace else "off"}')
+c = FakeChain(2); c.hats = [LogHat(c, i) for i in range(2)]; link = HL.HatLink(c.hats); link.pace = False
+link.write([0, 21]); link.write(burst); r = link.read(0)
+check(any(b == bytes(burst) for t, b in c.hats[0].log) and [B['thresh'] for B in c.b] == [201] * 2,
+      f'2 boards, the pacing off (firmware 38+): the burst to board 0\'s hat in one write')
 
 print('update:')
 import libs.firmwareupdate as fu

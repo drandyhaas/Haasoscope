@@ -13,7 +13,8 @@ that the hat goes back to its EEPROM's mode when fast USB2 ends. The ADCs are tu
 With --boards=N, N chained boards, each with its hat: every board's answers (through its own hat), and every event
 read from every board, each board's samples checked; their unique IDs must differ. And a burst of 64 commands (128
 bytes) in one write: every board must act on the last (board 0 passes them on through an 8-byte FIFO, at 1.5 Mbaud:
-with firmware 35-37 the library paces the bytes to its hat, else the later boards lose most of them).
+with firmware 35-37 the library paces the bytes to its hat, else the later boards lose most of them; 38+ takes them
+from its hat only as fast as it passes them on, and the library sends them at once).
 """
 import os, sys, time, io, contextlib
 import numpy as np

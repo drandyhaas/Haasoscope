@@ -259,6 +259,8 @@ class Haasoscope():
         if self.minfirmwareversion<32 and not self.hatlink and not isinstance(self.ser, HoldingPort):
             self.ser = HoldingPort(self.ser, self) # (commands wait for a board that may still be waiting for a trigger)
         if self.minfirmwareversion<20: self.restoreboardstate() # (before init's toggles: see notestate)
+        if self.hatlink: self.ser.pace = self.minfirmwareversion<38 # (38+ takes bytes from its hat only as fast as it
+        # passes them on down the chain: see hatlink.py)
         maxsamples = int(pow(2,self.boardramwidth())/pow(2,sendincrement))
         if self.num_samples>maxsamples: # (it would send fewer than asked for, and every event would be short)
             print("firmware",self.minfirmwareversion,"records",pow(2,self.boardramwidth()),"samples: using",maxsamples,"instead of",self.num_samples)
@@ -395,9 +397,10 @@ class Haasoscope():
         if self.db: print("clockbitstowait is",ds)
     
     def tellminidisplaychan(self,ch):
-        #tell it the channel to show on the mini-display
+        #tell it the channel to show on the mini-display: every board shows its own channel ch%4 (it compares the channel
+        #number within the board, so 4-7, the first board's in a chain of two, would never be drawn)
         self.ser.write(bytearray([126]))
-        self.ser.write(bytearray([ch]))
+        self.ser.write(bytearray([ch%num_chan_per_board]))
         self.chanforscreen=ch
         print("chanforscreen is",ch)
     

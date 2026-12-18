@@ -15,7 +15,9 @@ A board passes each byte it takes on to the next board, through an 8-byte FIFO a
 its serial port bytes come no faster than that, but from its hat they come at once: so, to a board that isn't the
 last, more than 8 bytes in one burst lost bytes on the way down the chain, and the next board parsed what was left
 (firmware 35-37). HatLink keeps to at most 7 bytes in any 1 ms there (PACE), never splitting a command, but for the
-flash updater's 162 frames (on the boards not selected, their bytes and fragments do nothing).
+flash updater's 162 frames (on the boards not selected, their bytes and fragments do nothing). Firmware 38+ takes a
+byte from its hat only when the FIFO has room for it, and the library turns the pacing off (pace) once it knows that
+every board has 38+.
 
 The hats can be in either mode: their serial ports (asynchronous FIFO, "slow USB2"), opened with pyserial, or the
 synchronous FIFO ("fast USB2"), opened with ftd2xx or pyftdi. The firmware sees which from the hat's clock. Change a

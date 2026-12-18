@@ -57,6 +57,9 @@ for b in range(nb):
     ser.reset_input_buffer(); cmd(53, b); cmd(147); v = ser.read(1); vs.append(v[0] if v else None)
 if None in vs or min(vs) < 25: print('needs firmware 25+, the boards have', vs); sys.exit(1)
 print('firmware version', vs[0] if nb == 1 else vs)
+# (before firmware 38, with all 8192 samples sent, the RAM's last write of the acquisition landed on the event's first
+# or second sample, which then held data one ADC clock after the event's last: those two aren't checked then)
+skip = 2 if min(vs) < 38 else 0
 cmd(53, nb - 1)
 
 def badfraction(b=0): # per channel: the fraction of the ramp's steps that aren't its step (or its wrap)
@@ -65,9 +68,7 @@ def badfraction(b=0): # per channel: the fraction of the ramp's steps that aren'
         r = event(b); n = len(r) // 4
         if n < 300: continue
         for c in range(4):
-            # (from the third sample: with all 8192 samples sent, the RAM's last write of the acquisition lands on the
-            # event's first or second sample, which then holds data one ADC clock after the event's last)
-            x = np.frombuffer(r[c * n + 2:(c + 1) * n], dtype=np.uint8).astype(int); s = np.diff(x)
+            x = np.frombuffer(r[c * n + skip:(c + 1) * n], dtype=np.uint8).astype(int); s = np.diff(x)
             rises = s[s > -64]; v, k = np.unique(rises, return_counts=True); step = v[np.argmax(k)]
             bad[c] += np.sum((s != step) & (s != step - 256)); tot[c] += len(s)
     return None if tot.min() == 0 else bad / tot
