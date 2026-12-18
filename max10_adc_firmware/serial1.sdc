@@ -96,6 +96,16 @@ set_input_delay -clock { clk_50 } 1 [get_ports i2c_*]
 # are placeholders that only keep those paths timed. TXE# goes to clk_50 through a synchronizer.
 set_input_delay -clock { usb_clk60 } -max 9 {usb_txe_busy usb_rxf}
 set_input_delay -clock { usb_clk60 } -min 0 {usb_txe_busy usb_rxf}
+# Since v35 the hat also sends command bytes, on the same data pins (pin_*). In fast mode the board takes one at the
+# second clock edge after the one at which it sets OE# low, and the hat drives it from 9 ns after OE# low (t6) until
+# after the edge at which it sees RD# low, the one after that (t5): so a setup multicycle of 2 from the OE# edge, with
+# the delay from it (OE#'s own output delay, up to about 7 ns at the slow corner, the hat's 9 ns and the traces), and
+# the hold check at that edge. In slow mode (clk_50) the byte is taken after RD# has been low for 3 clocks: not timed
+# (usb_clk60 and clk_50 are asynchronous groups).
+set_input_delay -clock { usb_clk60 } -max 16.5 [get_ports pin_*]
+set_input_delay -clock { usb_clk60 } -min 0 [get_ports pin_*]
+set_multicycle_path -setup -end 2 -from [get_ports pin_*] -to [get_registers {processor:inst|rx60byte[*]}]
+set_multicycle_path -hold -end 1 -from [get_ports pin_*] -to [get_registers {processor:inst|rx60byte[*]}]
 
 # The trigger inputs from the neighbouring boards (trig_in*) and the external trigger come from other boards' clocks
 # (the same frequency, but at a phase set by each board's clock phase calibration, not by placement here): not timed
@@ -141,9 +151,12 @@ set_output_delay -clock { clk_mainadc } -2 [get_ports trig_out*]
 
 set_output_delay -clock { clk_50 } -min 1 {usb_wr usb_siwu usb_pwrsv usb_oe usb_rd}
 set_output_delay -clock { clk_50 } -max 1 {usb_wr usb_siwu usb_pwrsv usb_oe usb_rd}
-set_output_delay -clock { usb_clk60 } -min 0 {usb_wr usb_siwu} -add_delay
-set_output_delay -clock { usb_clk60 } -max 7.9 {usb_wr usb_siwu} -add_delay
-# (usb_pwrsv, usb_oe and usb_rd are held high: nothing to time)
+set_output_delay -clock { usb_clk60 } -min 0 {usb_wr usb_siwu usb_oe usb_rd} -add_delay
+set_output_delay -clock { usb_clk60 } -max 7.9 {usb_wr usb_siwu usb_oe usb_rd} -add_delay
+# (usb_pwrsv is held high: nothing to time.) The data pins' output enable (drive60, in fast mode) changes a whole clock
+# before the hat drives them (OE# low) and after it stops (OE# high): a setup multicycle of 2.
+set_multicycle_path -setup -end 2 -from [get_registers {processor:inst|drive60}] -to [get_ports pin_*]
+set_multicycle_path -hold -end 1 -from [get_registers {processor:inst|drive60}] -to [get_ports pin_*]
 # clk_flash_out(_2) are the ADCs' clocks, from the PLL (through the global clock network) to their pins: clocks, not data
 # (they had output delays, and setup and hold multicycles of 2, which also relaxed hold by a whole cycle)
 set_false_path -to [get_ports {clk_flash_out clk_flash_out_2}]

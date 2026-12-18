@@ -16,7 +16,15 @@ usage: python host_check.py
             while it waits for a trigger), and old numbers aren't shown as new.
   usb2      which USB2 mode the library picks: fast when a hat can do it, else slow on the hat's serial port (not on a
             HaasoscopePro's FT232H), none when there's no hat; ports set by hand are used as they are; and going from
-            fast to slow releases the fast connections and takes the hats' serial ports.
+            fast to slow releases the fast connections and takes the hats' serial ports; (firmware 35+) commands go
+            over the hat when the board answers there, and no serial port is opened, but not when a serial port is
+            given by hand or the board doesn't answer there.
+  hatlink   (firmware 35+) commands over the USB2 hats (libs/hatlink.py), with a fake chain of boards, each with its
+            hat, that takes commands as the firmware does (from its hat, or from the board before it, passing them
+            on): the boards' order is found from their hats whatever IDs they had; settings go in through board 0's
+            hat and reach every board; what a board answers goes in through its own hat (the selected board's, or
+            the one an event or i2c read is for), and its answer comes back there, after the settings sent before
+            it; a flash erase reaches only the selected board; nothing goes to a board's serial port.
   update    (firmware 34+) firmware updates over serial (libs/firmwareupdate.py), with a fake chain of boards that
             follows the firmware's commands 160-164: the image is written in the order the board's factory image
             shows, read back, booted, and kept for power-ups (the marker) only once it runs; words lost on the way are
@@ -164,18 +172,24 @@ board = FakePort('COM6', 'USB-SERIAL CH340 (COM6)', 'USB VID:PID=1A86:7523 SER='
 hat = FakePort('COM9', 'USB Serial Port (COM9)', 'USB VID:PID=0403:6014 SER=FTHAT123', 'FTHAT123')
 pro = FakePort('COM7', 'USB Serial Port (COM7)', 'USB VID:PID=0403:6014 SER=FT9OSK9J_V1', 'FT9OSK9J_V1')
 descs = {'FTHAT1234': 'Haasoscope USB2', 'FT9OSK9J_v1.10': 'HaasoscopePro USB2'}
-def connect(ports, fast, usbport=None, autofast=True):
-    # setup_connections with these ports, a fast USB2 hat or not; returns the scope, and what openusbports was given
+def connect(ports, fast, usbport=None, autofast=True, hatver=None, serport=''):
+    # setup_connections with these ports, a fast USB2 hat or not; returns the scope, and what openusbports was given.
+    # hatver: the firmware version the board answers over its hat (None: no answer, as before firmware 35)
+    got = {'fastasked': False, 'slowports': None, 'serialopened': 0, 'probed': 0}
+    def fakeserial(*a, **k): got['serialopened'] += 1; return FakeSer()
+    def version(h): got['probed'] += 1; return hatver
     L.serial.tools.list_ports.comports = lambda: list(ports)
-    L.Serial = lambda *a, **k: FakeSer(); L.ftdidescriptions = lambda: dict(descs)
-    d = scope(); d.try_low_latency = lambda: None; d.autofastusb = autofast
+    L.Serial = fakeserial; L.ftdidescriptions = lambda: dict(descs); L.hatlink.version = version
+    d = scope(); d.try_low_latency = lambda: None; d.autofastusb = autofast; d.serport = serport
     if usbport is not None: d.usbport = list(usbport)
-    got = {'fastasked': False, 'slowports': None}
     def openfast():
         got['fastasked'] = True
         if fast: d.usbser.append('fast handle')
         return fast
-    def openslow(): got['slowports'] = list(d.usbport); return False
+    def openslow():
+        got['slowports'] = list(d.usbport)
+        for p in d.usbport: d.usbser.append('slow port ' + p); d.usbserports.append(p)
+        return len(d.usbport) > 0
     d.openfastusbports = openfast; d.openusbports = openslow
     with contextlib.redirect_stdout(io.StringIO()): ok = d.setup_connections()
     return d, got, ok
@@ -189,6 +203,19 @@ d, got, ok = connect([board, hat], fast=True, usbport=['COM12'])
 check(ok and not got['fastasked'] and not d.dofastusb and got['slowports'] == ['COM12'], 'USB2 ports set by hand: slow on those, no fast attempt')
 d, got, ok = connect([board, hat], fast=True, autofast=False)
 check(ok and not got['fastasked'] and got['slowports'] == ['COM9'], 'autofastusb off: slow')
+for fast in (True, False):
+    d, got, ok = connect([board, hat, pro], fast=fast, hatver=35)
+    check(ok and d.hatlink and isinstance(d.ser, L.hatlink.HatLink) and got['serialopened'] == 0 and d.usbsermap == [0]
+          and d.dofastusb == fast, f"{'fast' if fast else 'slow'} USB2, the board answers over its hat (firmware 35): "
+          f"commands over it, no serial port opened ({got['serialopened']})")
+d, got, ok = connect([hat], fast=True, hatver=35)
+check(ok and d.hatlink, 'no serial port at all: the hat is enough')
+d, got, ok = connect([board, hat], fast=True, hatver=34)
+check(ok and not d.hatlink and got['serialopened'] == 1 and d.serport == 'COM6', 'firmware 34 (no answer over the hat): commands over serial')
+d, got, ok = connect([board, hat], fast=True, hatver=35, serport='COM6')
+check(ok and not d.hatlink and got['probed'] == 0 and got['serialopened'] == 1, 'a serial port given by hand: commands over it, the hat not asked')
+d, got, ok = connect([board, FakePort('COM9', 'USB Serial Port (COM9)', 'USB VID:PID=0403:6014 SER=FTXX', 'FTXX')], fast=False, hatver=35)
+check(ok and not d.hatlink and got['probed'] == 0, 'slow USB2 on an FT232H not known to be a hat: no bytes sent to it, commands over serial')
 d, got, ok = connect([board, hat], fast=True)
 class FakeFtd:
     def __init__(self): self.calls = []
@@ -225,6 +252,80 @@ check(L.ishaasoscopehat(b'Haasoscope USB2') and not L.ishaasoscopehat('Haasoscop
       'a hat by its description, not a HaasoscopePro')
 check(L.ftdidescription({'': '', 'A': 'x', 'FT9OSK9J_v1.10': 'p'}, 'FT9OSK9J_V1') == 'p' and L.ftdidescription({'': '', 'A': 'x'}, 'AB12') == '',
       "serial numbers matched in full or by 8+ characters (Windows cuts them short), not by an empty or 1-letter one")
+
+print('hatlink:')
+from libs import hatlink as HL
+HL.time.sleep = lambda s: None
+class FakeChain:
+    # Boards with firmware 35+, chained, each with its USB2 hat. A board takes bytes from its hat or from the board
+    # before it (as serialprocessor.v does), passes the commands on down the chain, and answers over the hat a command
+    # came in on (else over its serial port: lost here, as with no serial cable). A byte from its own hat makes it the
+    # active board.
+    def __init__(self, n, ids=None):
+        self.b = [dict(id=(ids[i] if ids else 0), thru=False, last=False, thresh=128, erased=0, pend={}) for i in range(n)]
+        self.hats = [FakeHat(self, i) for i in range(n)]; self.serialout = bytearray()
+    def take(self, i, x, fromhat):
+        B = self.b[i]
+        if fromhat: B['thru'] = False
+        p = B['pend'].setdefault(fromhat, bytearray()); p.append(x)
+        need = {50: 2, 51: 2, 53: 2, 127: 2, 153: 2, 161: 3}.get(p[0], 1)
+        if len(p) < need: return
+        c, a = p[0], bytes(p[1:]); p.clear()
+        out = self.hats[i].out if fromhat else None
+        fwd = bytes([c]) + a
+        if c < 10: B['id'] = c; fwd = bytes([c + 1])
+        elif c == 50: B['id'] = a[0]; fwd = bytes([50, (a[0] + 1) & 255])
+        elif 20 <= c <= 29: B['last'] = B['id'] == c - 20
+        elif 30 <= c <= 39: B['thru'] = B['id'] != c - 30
+        elif c == 53: B['thru'] = B['id'] != a[0]
+        elif c == 127: B['thresh'] = a[0]
+        elif c in (51, 153) or 10 <= c <= 19:
+            if B['id'] == (a[0] if a else c - 10): self.answer(out, bytes([B['id']]) * 4)
+        elif c in (147, 157):
+            if not B['thru']:
+                s = bytes([B['id'], B['thresh']] + [0] * 22)
+                self.answer(out, bytes([35]) if c == 147 else s + (sum(s) & 0xffff).to_bytes(2, 'little')); fwd = b''
+        elif c == 161:
+            if not B['thru']: B['erased'] += 1; self.answer(out, b'\x01')
+        if i + 1 < len(self.b):
+            for y in fwd: self.take(i + 1, y, False)
+    def answer(self, out, r):
+        if out is None: self.serialout += r
+        else: out += r
+class FakeHat:
+    def __init__(self, chain, i): self.chain, self.i, self.out, self.timeout = chain, i, bytearray(), 0.1
+    def write(self, b):
+        for x in bytes(b): self.chain.take(self.i, x, True)
+    def read(self, n): r = bytes(self.out[:n]); del self.out[:n]; return r
+    def reset_input_buffer(self): self.out.clear()
+    in_waiting = property(lambda self: len(self.out))
+for ids in (None, [7, 3, 3], [2, 0, 1]):
+    c = FakeChain(3, ids); shuffled = [c.hats[2], c.hats[0], c.hats[1]]
+    with contextlib.redirect_stdout(io.StringIO()): order = HL.hatorder(shuffled, log=lambda *a: None)
+    check(order == [1, 2, 0], f'the boards order found from their hats, given out of order, IDs before {ids}: {order}')
+c = FakeChain(3); link = HL.HatLink(c.hats)
+link.write([0, 22]) # (the IDs, and which board is last, as init sends them)
+check([B['id'] for B in c.b] == [0, 1, 2] and [B['last'] for B in c.b] == [False, False, True], 'IDs and the last board, through board 0\'s hat down the chain')
+link.write([127, 77])
+check([B['thresh'] for B in c.b] == [77] * 3, 'a setting through board 0\'s hat reaches every board')
+for k in range(3):
+    link.write([53, k, 157]); r = link.read(26)
+    check(len(r) == 26 and r[0] == k and r[1] == 77 and not any(h.out for h in c.hats), f'53 {k}, 157: board {k} answers over its own hat')
+link.write([53, 2, 127, 99, 157]); r = link.read(26)
+check(len(r) == 26 and r[0] == 2 and r[1] == 99, 'a setting, then a command for board 2: it has the setting when it answers')
+link.write([51, 1]); r = link.read(4)
+check(r == bytes([1]) * 4, f'51 1: board 1\'s event, over its hat {r}')
+link.write([153, 2]); r = link.read(4)
+check(r == bytes([2]) * 4, f'153 2: board 2\'s, over its hat {r}')
+link.write([12]); r = link.read(4)
+check(r == bytes([2]) * 4, f'12: board 2\'s, over its hat {r}')
+link.write([53, 1, 161, 3, 252]); r = link.read(1)
+check(r == b'\x01' and [B['erased'] for B in c.b] == [0, 1, 0], f'53 1, 161 (erase): only board 1 erases {[B["erased"] for B in c.b]}')
+link.write([53, 0, 147]); r = link.read(1)
+check(r == bytes([35]), '53 0, 147: board 0\'s version')
+check(len(c.serialout) == 0, f'nothing answered over a serial port ({len(c.serialout)} bytes)')
+c = FakeChain(1); link = HL.HatLink(c.hats); link.write([53, 0, 157, 40, 40]); r = link.read(26)
+check(len(r) == 26, 'one board: everything over its hat')
 
 print('update:')
 import libs.firmwareupdate as fu
@@ -356,6 +457,14 @@ d.ser.expected = fu.towords(img, d.ser.order)
 with contextlib.redirect_stdout(io.StringIO()): v = d.updatefirmware(t.name)
 os.unlink(t.name)
 check(v == {0: 35} and not d.dohighres and not d.dofastusb, f"the library's updatefirmware, and its flags as a rebooted board's: {v}")
+class Counting(FakeBoards): # (counts the padding bytes, in the writes of words)
+    def write(self, b):
+        b = bytes(b)
+        if b[:1] == bytes([162]): self.n40 = getattr(self, 'n40', 0) + b.count(40)
+        FakeBoards.write(self, b)
+f = Counting(); fu.time.t = 0; link = HL.HatLink([f]); f.expected = fu.towords(img, f.order)
+logs.clear(); v = fu.update(link, 1, img, log=logs.append)
+check(v == {0: 35} and f.n40 == 0 and f.boards[0]['flash'][0] == fu.MARKER, f'an update over a USB2 hat: no padding after each word (the board reads its hat when ready) {v}, {f.n40} padding bytes')
 
 print('all checks OK' if nfail == 0 else f'{nfail} checks FAILED')
 sys.exit(1 if nfail else 0)

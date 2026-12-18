@@ -125,6 +125,8 @@ set_instance_assignment -name FAST_INPUT_REGISTER ON -to din4*
 # SIWU#) only runs in fast mode. Left to the fitter they were up to 5 columns away (and their clock with them).
 set_location_assignment LAB_X6_Y9 -to "processor:inst|usb_wr_fast"
 set_location_assignment LAB_X6_Y9 -to "processor:inst|usb_siwu_fast"
+set_location_assignment LAB_X11_Y24 -to "processor:inst|rd60"
+set_location_assignment LAB_X6_Y9 -to "processor:inst|oe60"
 set_location_assignment LAB_X13_Y24 -to "processor:inst|usb_dataio_fast[0]"
 set_location_assignment LAB_X30_Y22 -to "processor:inst|usb_dataio_fast[1]"
 set_location_assignment LAB_X19_Y24 -to "processor:inst|usb_dataio_fast[2]"
@@ -170,6 +172,11 @@ set_location_assignment PIN_80 -to trigout3_10
 set_location_assignment PIN_120 -to digital_in6
 set_location_assignment PIN_123 -to digital_in7
 set_location_assignment PIN_15 -to digital_in8
+# The hat's RXF#, TXE# and clock pulled up, so that with no hat they read as idle: no command bytes from it, no
+# writes, no fast mode (firmware 35 takes commands from the hat)
+set_instance_assignment -name WEAK_PULL_UP_RESISTOR ON -to usb_rxf
+set_instance_assignment -name WEAK_PULL_UP_RESISTOR ON -to usb_txe_busy
+set_instance_assignment -name WEAK_PULL_UP_RESISTOR ON -to usb_clk60
 set_instance_assignment -name WEAK_PULL_UP_RESISTOR ON -to digital_in7
 set_instance_assignment -name WEAK_PULL_UP_RESISTOR ON -to digital_in8
 set_location_assignment PIN_89 -to digital_in2

@@ -308,14 +308,14 @@ class MainWindow(TemplateBaseClass):
 
     def actionUpdate_firmware(self):
         # Write the firmware image that comes with this software (or one chosen) to the boards' flash over serial
-        # (firmware 34+; see libs/firmwareupdate.py), boot it, and keep it for power-ups once it runs. The boards'
-        # factory firmware stays as a fallback.
+        # (firmware 34+; see libs/firmwareupdate.py), or over their USB2 hats when the commands go there (firmware
+        # 35+), boot it, and keep it for power-ups once it runs. The boards' factory firmware stays as a fallback.
         from libs import firmwareupdate
         mb = QtWidgets.QMessageBox
         if d.serport=="" or not hasattr(d,'ser'):
-            mb.information(self, "Update firmware", "No board is connected over serial."); return
+            mb.information(self, "Update firmware", "No board is connected."); return
         if d.minfirmwareversion<34:
-            mb.information(self, "Update firmware", "The boards have firmware %d. Updates over serial need firmware "
+            mb.information(self, "Update firmware", "The boards have firmware %d. Updates need firmware "
                 "34 or later, flashed once over JTAG: max10_adc_firmware/output_files/serial1.pof (see commands.md)."
                 % d.minfirmwareversion); return
         rpd = firmwareupdate.DEFAULT_RPD
@@ -325,9 +325,9 @@ class MainWindow(TemplateBaseClass):
         built = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(rpd)))
         n = HaasoscopeLibQt.num_board
         if mb.question(self, "Update firmware", "Write the firmware in\n%s\n(built %s) to %s, now running firmware %d?\n\n"
-                "This takes about half a minute per board. The board's factory firmware stays in its flash as a fallback, "
+                "This takes about %s per board. The board's factory firmware stays in its flash as a fallback, "
                 "and is what it loads if the update is cancelled or fails. Afterwards, restart this software."
-                % (rpd, built, "the board" if n==1 else "the %d boards"%n, d.minfirmwareversion),
+                % (rpd, built, "the board" if n==1 else "the %d boards"%n, d.minfirmwareversion, "5 s" if d.hatlink else "20 s"),
                 mb.Yes | mb.No, mb.No) != mb.Yes: return
         if not d.paused: self.dostartstop()
         progress = QtWidgets.QProgressDialog("Starting...", "Cancel", 0, 1000, self)

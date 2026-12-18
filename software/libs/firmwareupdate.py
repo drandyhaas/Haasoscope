@@ -9,7 +9,8 @@ bad the chip goes back to image 0 by itself. A cancelled or failed update leaves
 the next power-up.
 
 Works on a pyserial port (or anything with write, read, timeout and reset_input_buffer), for the library
-(HaasoscopeLibQt.updatefirmware), the GUI's "Update firmware" and update_firmware.py.
+(HaasoscopeLibQt.updatefirmware), the GUI's "Update firmware" and update_firmware.py. With firmware 35+ that can be
+the boards' USB2 hats (libs/hatlink.py): then no serial port is needed.
 """
 import os, time
 import numpy as np
@@ -73,6 +74,7 @@ class Flash:
              # take 352 us at 1.5 Mbaud with 2 stop bits. A word sent too soon is lost, and found by the read back.
     def __init__(self, ser, board, log=print):
         self.ser, self.board, self.log = ser, board, log
+        if getattr(ser, 'paced', False): self.pad = 0 # (a board reads its USB2 hat only when it's ready for the byte)
 
     def select(self): self.ser.write(bytes([53, self.board])) # (the active board answers; the others pass bytes on)
 

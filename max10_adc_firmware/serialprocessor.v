@@ -11,7 +11,7 @@ phasecounterselect,phaseupdown,phasestep,scanclk,
 ext_trig_delay, noselftrig, usb_oe, usb_rd, usb_rxf, usb_pwrsv, clk_rd,
 nselftrigcoincidentreq, selftrigtempholdtime, allowsamechancoin,
 trigratecounter,trigratecountreset,
-clock_in, clk_adc, pll_locked);
+clock_in, clk_adc, pll_locked, displayin);
    input clk;
    input pll_locked; // the PLL that makes clk (and every other clock) is locked
    input clock_in; // the clock from the neighbouring board, this board's PLL reference when it is a clock slave
@@ -19,7 +19,8 @@ clock_in, clk_adc, pll_locked);
 	input[7:0] rxData;
    input rxReady;
    input txBusy;
-   output reg txStart;
+   output wire txStart; // (to the serial transmitter: a reply to a command that came from the USB2 hat goes to the hat instead)
+   reg txStartR=0; // set for one clock to send txData, to wherever the command came from (fromhat)
    output reg[7:0] txData;
    output reg[7:0] readdata;//first byte we got
    output wire spare,debug3,debug4;
@@ -187,6 +188,25 @@ clock_in, clk_adc, pll_locked);
   // READ takes the byte as the next command. (Before v32 every byte was dropped then, for up to 2 s.)
   reg rxpend=0;
   reg [7:0] rxpenddata=0;
+  reg rxpendhat=0; // (it came from the USB2 hat)
+  // The USB2 hat as a second command link (firmware 35): see the hat link, after the fast USB2 writer.
+  reg hatbyte; reg rxReadyE; reg [7:0] rxDataE; // (set at the top of the main block, each clock: a byte from either)
+  reg fromhat=0; // the command being handled came from the hat: its replies go back to the hat
+  reg hat_take_tgl=0; // toggled when the main block takes hat_rxdata
+  reg hat_take_seen=0; // (the hat link's copy of it)
+  reg hat_rxvalid=0; // hat_rxdata holds a byte from the hat that hasn't been taken
+  reg [7:0] hat_rxdata=0;
+  reg hat_txreq_r=0; reg [7:0] hat_txdata_r=0; // txStartR && fromhat and txData, as registers (set at the end of the
+  // main block, whose assignments to them are blocking)
+  reg hat_txpend=0; reg [7:0] hat_txbyte=0; // a reply byte the hat link hasn't sent yet
+  reg slowev=0; // the main block is sending an event over slow USB2 (WRITE_USB_EXT*): its writer has the hat's pins
+  reg hs_active=0; // the hat link is reading a command byte or sending a reply byte in slow mode: it has the pins
+  reg hatsync=0; // the hat's clock runs (a change of c60div[1] in the last 64 clocks): it is in its synchronous FIFO mode
+  reg tx60req=0, tx60ack=0, rx60tgl=0, rx60ack=0; // the hat link's handshakes with the fast USB2 writer (usb_clk60)
+  reg [1:0] tx60ack_s=0, rx60tgl_s=0; // (synchronized to clk)
+  wire hat_txbusy = hat_txreq_r || hat_txpend || (tx60req!=tx60ack_s[1]);
+  wire txBusyE = fromhat ? hat_txbusy : txBusy;
+  assign txStart = txStartR && !fromhat;
   // Cycles since the last received byte. The host streams the bytes of a command
   // back-to-back, so a long gap part-way through a multi-byte command means a byte
   // was lost or corrupted (the UART drops framing-error bytes). Used to resync the
@@ -286,14 +306,14 @@ clock_in, clk_adc, pll_locked);
   reg [7:0] usb2counter;
   output reg do_usb=0;
   input usb_clk60;
-  output wire [7:0] usb_dataio;
+  inout wire [7:0] usb_dataio; // (bits 3-7 also drive the OLED, from displayin, while the hat isn't using them)
+  input [4:0] displayin; // the OLED's SPI signals
   reg [7:0] usb_dataio_slow;
   reg [7:0] usb_dataio_fast;
 
   input usb_txe_busy;
   reg usb_txe_not_busy, usb_txe_not_busy_s; // (TXE# synchronized to clk, through two flops: it's asynchronous in slow mode)
-  output reg usb_oe=1;
-  output reg usb_rd=1;
+  output wire usb_oe, usb_rd;
   input usb_rxf;
   output reg usb_pwrsv=1;
   output wire usb_wr, usb_siwu;
@@ -429,10 +449,18 @@ clock_in, clk_adc, pll_locked);
     flgo<=0; // (a one-clock pulse, from the states below; non-blocking, as flashupdate reads it)
     usb_txe_not_busy_s <= ~usb_txe_busy; usb_txe_not_busy <= usb_txe_not_busy_s;
     usback_s <= {usback_s[0], usback}; // (the fast USB2 writer's acknowledge, synchronized to clk)
+    // A command byte from the USB2 hat (the hat link holds one, in hat_rxdata) is taken like one from the serial
+    // receiver, in the states that read bytes, in a clock without a serial byte. It is taken only then: the hat keeps
+    // the host's bytes until they are read, while a serial byte is there for one clock only.
+    hatbyte = hat_rxvalid && (hat_take_tgl==hat_take_seen) && !rxReady &&
+      ((state==READ && !rxpend) || state==READMORE || state==FLASHRX || state==WAITING);
+    if (hatbyte) hat_take_tgl <= ~hat_take_tgl;
+    rxReadyE = rxReady || hatbyte;
+    rxDataE = rxReady ? rxData : hat_rxdata;
     // Idle-gap detector (equivalent to the UART's RxD_endofpacket, derived here from
     // rxReady so no extra port/schematic wiring is needed): reset on every byte, and
     // saturate at the timeout so the integer can't run away.
-    if (rxReady) rxgapcounter = 0;
+    if (rxReadyE) rxgapcounter = 0;
     else if (rxgapcounter < READMORE_IDLE_TIMEOUT) rxgapcounter = rxgapcounter + 1;
     if (ramsettle!=RAM_SETTLE) ramsettle=ramsettle+1;
     // Hand I2C requests to the I2C engine (the always block further down), one at a time and only while it is idle:
@@ -509,7 +537,7 @@ clock_in, clk_adc, pll_locked);
       READ: begin
 		  get_ext_data<=0;
 		  adcreset<=1;
-		  txStart<=0;
+		  txStartR=0;
 		  getadcdata<=0;
 		  bytesread<=0;
 		  byteswanted<=0;
@@ -520,8 +548,11 @@ clock_in, clk_adc, pll_locked);
 		  serialdelaycounter=0;
 		  trigratecountreset=0;
 		  lockin_reading=0;
-        if (rxReady || rxpend) begin
-			 readdata = rxpend ? rxpenddata : rxData; // (a byte that ended a WAITING, or a new one)
+        if (rxReadyE || rxpend) begin
+			 readdata = rxpend ? rxpenddata : rxDataE; // (a byte that ended a WAITING, or a new one)
+			 fromhat <= rxpend ? rxpendhat : hatbyte; // (replies go back the way the command came)
+			 // A command from this board's own hat is for this board, whatever the chain's last selection was
+			 if (rxpend ? rxpendhat : hatbyte) serial_passthrough=0;
 			 rxpend=0;
           state = SOLVING;
         end
@@ -529,10 +560,10 @@ clock_in, clk_adc, pll_locked);
 		
 		READMORE: begin
 			newcomdata=0;
-			if (rxReady) begin
-				extradata[bytesread] = rxData;
-				if (addonetoextradata) comdata=rxData+1;//for propogating the board ID
-				else comdata=rxData;
+			if (rxReadyE) begin
+				extradata[bytesread] = rxDataE;
+				if (addonetoextradata) comdata=rxDataE+1;//for propogating the board ID
+				else comdata=rxDataE;
 				newcomdata=1; //pass it on
 				bytesread = bytesread+1;
 				if (bytesread>=byteswanted) state=SOLVING;
@@ -1100,7 +1131,7 @@ clock_in, clk_adc, pll_locked);
 				end
 				else begin
 					ioCountToSend = 1;
-					data[0]=34; // this is the firmware version (28: 147 also resets the gain relays, SPI writes queued, slow ADC readout fixed, ext trigger delays up to 31, 4-channel coincidence; 29: 121/122 clamp their whole argument, USB2 hat write line idle from power-up, spare pins locked; 30: idle state machines while the PLL is unlocked, safe state machines, cleaner clock crossings; 31: ADC data captured in the I/O registers, narrower counters, 9x9 lock-in multiplies, 156 clock check; 32: a command ends the wait for a trigger, lock-in over the event's samples in 3 ms with a checksum, 157 settings readback, arguments checked, the ADCs off at startup; 33: trigger board support removed (trigout[0] pulses on each trigger in noselftrig mode too), OLED columns updated with the trigger anywhere in memory and drawn as they're read out (1,282 fewer LEs), pong start screen, fast USB2 events handed over with a request/acknowledge toggle, fast USB2 registers next to their pins; 34: firmware updates over serial, 160-164, with the factory image kept as a fallback)
+					data[0]=35; // this is the firmware version (28: 147 also resets the gain relays, SPI writes queued, slow ADC readout fixed, ext trigger delays up to 31, 4-channel coincidence; 29: 121/122 clamp their whole argument, USB2 hat write line idle from power-up, spare pins locked; 30: idle state machines while the PLL is unlocked, safe state machines, cleaner clock crossings; 31: ADC data captured in the I/O registers, narrower counters, 9x9 lock-in multiplies, 156 clock check; 32: a command ends the wait for a trigger, lock-in over the event's samples in 3 ms with a checksum, 157 settings readback, arguments checked, the ADCs off at startup; 33: trigger board support removed (trigout[0] pulses on each trigger in noselftrig mode too), OLED columns updated with the trigger anywhere in memory and drawn as they're read out (1,282 fewer LEs), pong start screen, fast USB2 events handed over with a request/acknowledge toggle, fast USB2 registers next to their pins; 34: firmware updates over serial, 160-164, with the factory image kept as a fallback; 35: commands and replies over the USB2 hat as well, so a board with a hat needs no serial cable)
 					state=WRITE1;
 				end
 				
@@ -1303,18 +1334,18 @@ clock_in, clk_adc, pll_locked);
 		// reads the flash back. (The host follows each 162 with bytes 40, which do nothing, while the flash writes.)
 		FLASHRX: begin
 			newcomdata=0;
-			if (rxReady) begin
-				if (rxData[7:4]==4'h4) begin
-					comdata=rxData;
+			if (rxReadyE) begin
+				if (rxDataE[7:4]==4'h4) begin
+					comdata=rxDataE;
 					newcomdata=1; //pass it on
-					flframe={flframe[63:0], rxData[3:0]};
-					if (flnib<13) begin fls1=fls1+rxData[3:0]; fls2=fls2+fls1; end
+					flframe={flframe[63:0], rxDataE[3:0]};
+					if (flnib<13) begin fls1=fls1+rxDataE[3:0]; fls2=fls2+fls1; end
 					flnib=flnib+1'b1;
 					if (flnib==17) state=FLASHGO;
 				end
 				else begin // a byte was lost: drop the word, and take this byte as a command
 					if (!serial_passthrough) flwrbad=flwrbad+1'b1;
-					rxpenddata=rxData; rxpend=1;
+					rxpenddata=rxDataE; rxpendhat=hatbyte; rxpend=1;
 					state=READ;
 				end
 			end
@@ -1354,7 +1385,7 @@ clock_in, clk_adc, pll_locked);
 			if (!flbusy) begin ioCount=0; state=FLASHRD3; end
 		end
 		FLASHRD3: begin
-			if (!txBusy) begin
+			if (!txBusyE) begin
 				case (ioCount[1:0])
 					2'd0: txData=flrdata[7:0];
 					2'd1: txData=flrdata[15:8];
@@ -1362,12 +1393,12 @@ clock_in, clk_adc, pll_locked);
 					default: txData=flrdata[31:24];
 				endcase
 				evsum=evsum+txData;
-				txStart=1;
+				txStartR=1;
 				state=FLASHRD4;
 			end
 		end
 		FLASHRD4: begin
-			txStart=0;
+			txStartR=0;
 			if (ioCount!=3) begin ioCount=ioCount+1'b1; state=FLASHRD3; end
 			else begin
 				fladdr=fladdr+1'b1;
@@ -1377,20 +1408,20 @@ clock_in, clk_adc, pll_locked);
 			end
 		end
 		FLASHSUM1: begin
-			if (!txBusy) begin
+			if (!txBusyE) begin
 				txData = ioCount[0] ? evsum[15:8] : evsum[7:0];
-				txStart=1;
+				txStartR=1;
 				state=FLASHSUM2;
 			end
 		end
 		FLASHSUM2: begin
-			txStart=0;
+			txStartR=0;
 			if (ioCount==0) begin ioCount=1; state=FLASHSUM1; end
 			else state=READ;
 		end
 		// 160: the updater's status (see commands.md), then the 16-bit sum of the 12 bytes (low byte first)
 		FLASHST1: begin
-			if (!txBusy) begin
+			if (!txBusyE) begin
 				case (ioCount)
 					0: txData = 8'd1; // (the updater's version)
 					1: txData = {flstarted, flmarker, 2'b00, flmsm};
@@ -1408,12 +1439,12 @@ clock_in, clk_adc, pll_locked);
 					default: txData = evsum[15:8];
 				endcase
 				if (ioCount<12) evsum = evsum + txData;
-				txStart = 1;
+				txStartR = 1;
 				state = FLASHST2;
 			end
 		end
 		FLASHST2: begin
-			txStart = 0;
+			txStartR = 0;
 			if (ioCount<13) begin
 				ioCount = ioCount + 1;
 				state = FLASHST1;
@@ -1435,8 +1466,8 @@ clock_in, clk_adc, pll_locked);
 		WAITING: begin
 			newcomdata<=0; //set this back, to just send out data once
 			timeoutcounter=timeoutcounter+1;
-			if (rxReady) begin // a new command: stop waiting (the event stays, for the next request), and take it
-				rxpenddata=rxData;
+			if (rxReadyE) begin // a new command: stop waiting (the event stays, for the next request), and take it
+				rxpenddata=rxDataE; rxpendhat=hatbyte;
 				rxpend=1;
 				state=READ;
 			end
@@ -1555,7 +1586,7 @@ clock_in, clk_adc, pll_locked);
 			if ( timeoutcounter > 100000000 ) begin rden=0; state=READ; end // (it takes about 3 ms)
 		end
 		LOCKINWRITE1: begin
-       if (!txBusy) begin
+       if (!txBusyE) begin
           if (ioCount==0) txData = lockinresult1[7+8*0:0+8*0];
           else if (ioCount==1) txData = lockinresult1[7+8*1:0+8*1];
           else if (ioCount==2) txData = lockinresult1[7+8*2:0+8*2];
@@ -1576,12 +1607,12 @@ clock_in, clk_adc, pll_locked);
           else if (ioCount==17) txData = lockinsum[15:8];
 			 else txData = 0;
           if (ioCount<16) lockinsum = lockinsum + txData;
-          txStart = 1;
+          txStartR = 1;
           state = LOCKINWRITE2;
         end
       end
       LOCKINWRITE2: begin
-        txStart = 0;
+        txStartR = 0;
         if (ioCount < numlockinbytes-1+(sendcrc ? 2 : 0)) begin
           ioCount = ioCount + 1;
           state = LOCKINWRITE1;
@@ -1612,10 +1643,10 @@ clock_in, clk_adc, pll_locked);
 			3: txbyte=ram_output4;
 			4: txbyte=digital_buffer1; // the digital logic analyzer buffer
 			endcase
-			txData<=txbyte;
-			if( (!txBusy) && (thecounter[clockbitstowait]!=thecounterbit) && ramsettle==RAM_SETTLE) begin // wait a few clock cycles
-				txStart<= 1;
-				evsum = evsum + txbyte; // the byte the UART latches on the next clock (txData<=txbyte above)
+			txData=txbyte;
+			if( (!txBusyE) && (thecounter[clockbitstowait]!=thecounterbit) && ramsettle==RAM_SETTLE) begin // wait a few clock cycles
+				txStartR= 1;
+				evsum = evsum + txbyte; // the byte the UART latches on the next clock (txData=txbyte above)
 				serialdelaycounter=serialdelaycounter+1;
 				SendCount = SendCount + (2**sendincrement);
 				rdaddress_slow = rdaddress_slow + (2**sendincrement);
@@ -1634,7 +1665,7 @@ clock_in, clk_adc, pll_locked);
 			end
 		end
 		WRITE_EXT2: begin
-			txStart<= 0; // one clock is enough for the UART; held for 2^clockbitstowait clocks (125 with 9+ is longer than a
+			txStartR= 0; // one clock is enough for the UART; held for 2^clockbitstowait clocks (125 with 9+ is longer than a
 			             // byte takes to send) the UART saw it still high when done, and sent the byte again
 			if( thecounter[clockbitstowait]==thecounterbit ) begin
 				if(SendCount[ram_width+2:ram_width]==blockstosend) begin // it's 5 (or more) blocks including the logic analyzer info
@@ -1686,7 +1717,7 @@ clock_in, clk_adc, pll_locked);
 		WRITE_USB_EXT1: begin
 			//debug2<=1;
 			rden = 1;
-			if (usb_txe_not_busy) begin
+			if (usb_txe_not_busy && !hs_active) begin // (and the hat link isn't reading a command or sending a reply)
 				usbwaitcounter = 0;
 				thecounterbit=thecounter[clockbitstowait];
 				usb2counter<=0;
@@ -1792,16 +1823,16 @@ clock_in, clk_adc, pll_locked);
 				ramsettle=0;
 			end
 			writeadc<=0;
-			if(!txBusy && (thecounter[clockbitstowait]!=thecounterbit) && ramsettle==RAM_SETTLE) begin // (and the RAM shows the sample at writesamp)
+			if(!txBusyE && (thecounter[clockbitstowait]!=thecounterbit) && ramsettle==RAM_SETTLE) begin // (and the RAM shows the sample at writesamp)
 				if (writebyte) txData=adcramdata[11:8];
 				else txData=adcramdata[7:0];
-				txStart=1;
+				txStartR=1;
 				serialdelaycounter=serialdelaycounter+1;
 				state=WRITE_BYTE2;
 			end
 		end
 		WRITE_BYTE2: begin
-			txStart=0;
+			txStartR=0;
 			if(serialdelaycounter==0 && serialdelaytimer<serialdelaytimerwait) begin // every 32 bytes, 50000 is 1 ms
 				serialdelaytimer=serialdelaytimer+1;
 			end
@@ -1819,14 +1850,14 @@ clock_in, clk_adc, pll_locked);
 		//just writng out some data bytes over serial
 		WRITE1: begin
        newcomdata<=0; //set this back, to just send out data once
-       if (!txBusy) begin
+       if (!txBusyE) begin
           txData = data[ioCount];
-          txStart = 1;
+          txStartR = 1;
           state = WRITE2;
         end
       end
       WRITE2: begin
-        txStart = 0;
+        txStartR = 0;
         if (ioCount < ioCountToSend-1) begin
           ioCount = ioCount + 1;
           state = WRITE1;
@@ -1843,7 +1874,7 @@ clock_in, clk_adc, pll_locked);
 		// 157: the settings, 24 bytes, then their 16-bit sum (low byte first). (A garbled or lost command byte can change
 		// a setting without the host knowing: a toggle flips, or an argument is taken as a command.)
 		SETTINGS1: begin
-			if (!txBusy) begin
+			if (!txBusyE) begin
 				case (ioCount)
 					0: txData = myid;
 					1: txData = trigthresh;
@@ -1874,12 +1905,12 @@ clock_in, clk_adc, pll_locked);
 					default: txData = 0;
 				endcase
 				if (ioCount<24) evsum = evsum + txData;
-				txStart = 1;
+				txStartR = 1;
 				state = SETTINGS2;
 			end
 		end
 		SETTINGS2: begin
-			txStart = 0;
+			txStartR = 0;
 			if (ioCount<25) begin
 				ioCount = ioCount + 1;
 				state = SETTINGS1;
@@ -1920,6 +1951,10 @@ clock_in, clk_adc, pll_locked);
       state=READ;
       SPIsend=0; spiphase=0;
     end
+    // (for the hat link: this block's assignments to these are blocking, so it gets them as they are set)
+    hat_txreq_r <= txStartR && fromhat;
+    hat_txdata_r <= txData;
+    slowev <= (state==WRITE_USB_EXT1 || state==WRITE_USB_EXT2 || state==WRITE_USB_EXT3 || state==WRITE_USB_EXT4 || state==WRITE_USB_EXT5);
 	 
   end
 
@@ -1937,34 +1972,54 @@ reg [1:0] usbreq_s=0; // usbreq synchronized to usb_clk60
 reg do_fast_usb=0;
 reg[3:0] usbdonecounterfast=0;
 reg [ram_width:0] SendCount_fast=0;
-reg[1:0] usb2state;
-localparam USBFAST_IDLE=0, USBFAST_BUSY=1, USBFAST_WRITE=2, USBFAST_DONE=3;
+reg[3:0] usb2state;
+localparam USBFAST_IDLE=0, USBFAST_BUSY=1, USBFAST_WRITE=2, USBFAST_DONE=3,
+  USBFAST_TX0=4, USBFAST_TX1=5, USBFAST_RD1=6, USBFAST_RD2=7, USBFAST_RD3=8, USBFAST_RD4=9, USBFAST_RD5=10, USBFAST_RD6=11;
+// (the hat link's byte transfers in fast mode, see the hat link below)
+reg [1:0] tx60req_s=0, rx60ack_s=0; // (synchronized to usb_clk60)
+reg [7:0] tx60byte=0; // (clk) a reply byte for the hat, stable while tx60req!=tx60ack
+reg [7:0] rx60byte=0; // a command byte from the hat, stable while rx60tgl!=rx60ack
+reg [20:0] tx60to=0;
+reg [6:0] siwu60=0; // counts down after a reply byte: SIWU# low for its last 3 clocks
+reg drive60=1, rd60=1, oe60=1; // the data pins driven, RD#, OE#
+reg [1:0] c60div=0; // (its bit 1 shows the hat link that this clock runs)
+// hatsync (clk) in usb_clk60: the pins are this writer's (see the hat link). Cleared at once when hatsync goes low, so
+// that when the hat's clock starts again after a stop these don't hold a stale 1: transfers only start two of its
+// clocks after the pins are switched over, and the writer waits in IDLE until then.
+reg [1:0] hatsync60=0;
+always @(posedge usb_clk60 or negedge hatsync) if (!hatsync) hatsync60 <= 2'b00; else hatsync60 <= {hatsync60[0], 1'b1};
 // The RAMs' read port: the fast USB2 writer's clock and address while it is on, except while the lock-in reads them
 // (it read one stale address then, so its sums were wrong).
 wire readfast = do_usb && do_fast_usb && !lockin_reading;
 assign rdaddress = (readfast ? rdaddress_fast : rdaddress_slow);
 assign rdadtwo = (readfast ? rdaddress_fast : rdadtwo_slow);
-assign usb_dataio = ((do_usb && do_fast_usb) ? usb_dataio_fast : usb_dataio_slow);
-assign usb_wr = ((do_usb && do_fast_usb) ? usb_wr_fast : usb_wr_slow);
-assign usb_siwu = ((do_usb && do_fast_usb) ? usb_siwu_fast : usb_siwu_slow);
 assign clk_rd = (readfast ? usb_clk60 : clk);
 reg [ram_width:0] nsmp2 = 0; // for timing
 reg [2:0] SendCount_fast_chan=0;
 localparam fastusbpadding=3;
 always @(posedge usb_clk60) begin
 	usbreq_s <= {usbreq_s[0], usbreq};
+	tx60req_s <= {tx60req_s[0], tx60req}; rx60ack_s <= {rx60ack_s[0], rx60ack};
+	c60div <= c60div + 1'b1;
 	case (usb2state)
 		USBFAST_IDLE: begin
 			usb_wr_fast<=1;
-			usb_siwu_fast<=1;
+			usb_siwu_fast <= !(siwu60!=0 && siwu60<=3); // (flushes a reply's bytes to the PC: see USBFAST_TX1)
+			if (siwu60!=0) siwu60<=siwu60-1'b1;
 			if (nsmp>0) nsmp2<=nsmp+fastusbpadding;
 			else nsmp2<=(2**ram_width)+fastusbpadding;
 			SendCount_fast<=nsmp2-1;
 			SendCount_fast_chan<=0;
 			rdaddress_fast = wraddress_triggerpoint - triggerpoint - 2*(2**sendincrement);
 			usbdonecounterfast<=0;
-			if (usbreq_s[1]!=usback) begin // a request
+			if (!hatsync60[1]) ; // (the pins aren't this writer's yet)
+			else if (usbreq_s[1]!=usback) begin // a request
 				usb2state<=USBFAST_BUSY;
+			end
+			else if (tx60req_s[1]!=tx60ack) usb2state<=USBFAST_TX0; // a reply byte from the hat link
+			else if (!usb_rxf && rx60tgl==rx60ack_s[1]) begin // a command byte from the PC, and the hat link took the last one
+				drive60<=0; // (let go of the data pins: the hat drives them once it sees OE# low)
+				usb2state<=USBFAST_RD1;
 			end
 		end
 		USBFAST_BUSY: begin
@@ -2008,6 +2063,32 @@ always @(posedge usb_clk60) begin
 			if (usbdonecounterfast>1) usb2state<=USBFAST_IDLE;// (holds SIWU# low for a few clocks)
 			else usbdonecounterfast<=usbdonecounterfast+1;
 		end
+		// A reply byte (tx60byte): on the pins with WR# high, then WR# low until the hat takes it (TXE# low at the same
+		// clock edge, as in USBFAST_WRITE). SIWU# then sends it to the PC about 1 us after the reply's last byte.
+		USBFAST_TX0: begin
+			usb_wr_fast<=0; tx60to<=0;
+			usb2state<=USBFAST_TX1;
+		end
+		USBFAST_TX1: begin
+			if (!usb_txe_busy || tx60to[20]) begin // taken (or the PC hasn't read the hat for 17 ms: dropped)
+				usb_wr_fast<=1;
+				tx60ack<=~tx60ack;
+				siwu60<=7'd64;
+				usb2state<=USBFAST_IDLE;
+			end
+			else tx60to<=tx60to+1'b1;
+		end
+		// A command byte (docs/USB2 FT232H.pdf, 4.4.1): the pins let go (in IDLE), OE# low a clock later, and the byte
+		// taken two clocks after that: the hat drives it from 9 ns after OE# low until the clock after it sees RD# low.
+		// RD# is low for one clock edge, at which the hat moves on to its next byte; then OE# high, and the pins driven
+		// again a clock later.
+		USBFAST_RD1: begin oe60<=0; usb2state<=USBFAST_RD2; end
+		USBFAST_RD2: usb2state<=USBFAST_RD3;
+		USBFAST_RD3: begin rx60byte<=usb_dataio; rd60<=0; usb2state<=USBFAST_RD4; end
+		USBFAST_RD4: begin rd60<=1; oe60<=1; rx60tgl<=~rx60tgl; usb2state<=USBFAST_RD5; end
+		USBFAST_RD5: usb2state<=USBFAST_RD6;
+		USBFAST_RD6: begin drive60<=1; usb2state<=USBFAST_IDLE; end
+		default: begin usb_wr_fast<=1; rd60<=1; oe60<=1; drive60<=1; usb2state<=USBFAST_IDLE; end
 	endcase
 	case(SendCount_fast_chan) //rotate through the outputs
 		0: usb_dataio_fast=ram_output1;
@@ -2016,7 +2097,95 @@ always @(posedge usb_clk60) begin
 		3: usb_dataio_fast=ram_output4;
 		4: usb_dataio_fast=digital_buffer1; // the digital logic analyzer buffer
 	endcase
+	if (usb2state==USBFAST_TX0 || usb2state==USBFAST_TX1) usb_dataio_fast=tx60byte; // (a reply byte)
 end
+
+// The USB2 hat as a command link (firmware 35). The host can send commands to the hat as it would to the serial
+// port: they are taken like serial bytes (hatbyte, in the main block), and each reply goes back the way its command
+// came (fromhat). So a board with a hat needs no serial cable (the hat can power it too). The hat holds the host's
+// bytes until they're read, so none are lost while the board is busy; one at a time waits in hat_rxdata. The hat's
+// clock shows which of its modes it is in: it only runs in the synchronous FIFO mode (fast USB2), and then the fast
+// writer (above, in usb_clk60) reads and writes the bytes. Otherwise (the asynchronous FIFO mode, which the PC's
+// serial port driver uses: slow USB2) this block does, with RD# and WR# (docs/USB2 FT232H.pdf, 4.5).
+reg [2:0] c60s=0;
+reg [6:0] c60idle=7'h7f;
+localparam HS_IDLE=4'd0, HS_R1=4'd1, HS_R2=4'd2, HS_R3=4'd3, HS_R4=4'd4, HS_R5=4'd5, HS_W1=4'd6, HS_W2=4'd7, HS_W3=4'd8,
+  HS_W4=4'd9, HS_SIWU=4'd10;
+reg [3:0] hs_st=HS_IDLE; // (slow mode)
+reg hs_rdbus=0; // the data pins let go, for the hat to drive
+reg hs_owns=0; // the data pins carry hs_dout
+reg hs_rd=1, hs_wr=1, hs_siwu=1;
+reg [7:0] hs_dout=0;
+reg [2:0] hs_cnt=0;
+reg [4:0] hs_idle=0;
+reg hs_sent=0; // a reply byte went to the hat since the last SIWU#
+reg [21:0] hs_to=0;
+reg rxf_s0=1, rxf_s=1; // RXF#, synchronized
+reg [2:0] hs_rxflow=0; // clocks RXF# has been low (a byte is only read after 7: by then a clock from the hat would have
+                       // shown, so a byte the PC sent just after putting it in its synchronous mode isn't read the slow way)
+always @(posedge clk) begin
+	c60s <= {c60s[1:0], c60div[1]};
+	if (c60s[2]!=c60s[1]) c60idle<=0;
+	else if (!c60idle[6]) c60idle<=c60idle+1'b1;
+	hatsync <= !c60idle[6];
+	rxf_s0 <= usb_rxf; rxf_s <= rxf_s0;
+	if (rxf_s) hs_rxflow<=0; else if (hs_rxflow!=3'd7) hs_rxflow<=hs_rxflow+1'b1;
+	tx60ack_s <= {tx60ack_s[0], tx60ack}; rx60tgl_s <= {rx60tgl_s[0], rx60tgl};
+	if (hat_take_tgl!=hat_take_seen) begin hat_take_seen<=hat_take_tgl; hat_rxvalid<=0; end // (taken by the main block)
+	if (hat_txreq_r) begin hat_txbyte<=hat_txdata_r; hat_txpend<=1; hs_to<=0; end // (it waits for !hat_txbusy before the next)
+	if (hatsync) begin // fast mode: the bytes go through the fast writer
+		hs_st<=HS_IDLE; hs_active<=0; hs_rdbus<=0; hs_owns<=0; hs_rd<=1; hs_wr<=1; hs_siwu<=1; hs_sent<=0; hs_cnt<=0;
+		if (hat_txpend && tx60req==tx60ack_s[1]) begin tx60byte<=hat_txbyte; tx60req<=~tx60req; hat_txpend<=0; end
+		if (rx60tgl_s[1]!=rx60ack && !hat_rxvalid) begin hat_rxdata<=rx60byte; hat_rxvalid<=1; rx60ack<=rx60tgl_s[1]; end
+	end
+	else begin
+		tx60req<=tx60ack_s[1]; rx60ack<=rx60tgl_s[1]; // (nothing goes through the fast writer without its clock)
+		case (hs_st)
+		HS_IDLE: begin
+			hs_rd<=1; hs_wr<=1; hs_siwu<=1; hs_owns<=0; hs_rdbus<=0; hs_active<=0;
+			if (hat_txpend || !hs_sent) hs_idle<=0; else if (hs_idle!=5'd31) hs_idle<=hs_idle+1'b1;
+			if (hs_cnt!=0) hs_cnt<=hs_cnt-1'b1; // (after a transfer: RXF# and TXE# through their synchronizers aren't current yet)
+			else if (slowev) ; // (an event is going out over slow USB2: its writer has the pins)
+			else if (!c60idle[6]) ; // (the hat's clock has just started: the PC has put it in its synchronous mode)
+			else if (hat_txpend) begin
+				if (usb_txe_not_busy) begin hs_dout<=hat_txbyte; hs_owns<=1; hs_active<=1; hs_st<=HS_W1; end
+				else if (hs_to[21]) hat_txpend<=0; // (the PC hasn't read the hat for 42 ms: dropped)
+				else hs_to<=hs_to+1'b1;
+			end
+			else if (hs_rxflow==3'd7 && !hat_rxvalid) begin hs_rdbus<=1; hs_active<=1; hs_st<=HS_R1; end
+			else if (hs_idle==5'd31) begin hs_siwu<=0; hs_cnt<=3'd3; hs_st<=HS_SIWU; end // (sends the reply to the PC now)
+		end
+		// a command byte: RD# low for 3 clocks (30 ns or more), the byte taken at the end (it is on the pins 14 ns after
+		// RD# low), and the pins driven again a clock after RD# goes high
+		HS_R1: begin hs_rd<=0; hs_st<=HS_R2; end
+		HS_R2: hs_st<=HS_R3;
+		HS_R3: hs_st<=HS_R4;
+		HS_R4: begin hat_rxdata<=usb_dataio; hat_rxvalid<=1; hs_rd<=1; hs_st<=HS_R5; end
+		HS_R5: begin hs_rdbus<=0; hs_cnt<=3'd4; hs_st<=HS_IDLE; end // (RXF# is high for 49 ns or more after RD# goes high)
+		// a reply byte: on the pins a clock before WR# goes low (5 ns or more), WR# low for 2 clocks (30 ns or more), and
+		// held for a clock after it goes high (5 ns or more)
+		HS_W1: begin hs_wr<=0; hs_st<=HS_W2; end
+		HS_W2: hs_st<=HS_W3;
+		HS_W3: begin hs_wr<=1; hs_st<=HS_W4; end
+		HS_W4: begin hat_txpend<=0; hs_sent<=1; hs_cnt<=3'd3; hs_st<=HS_IDLE; end
+		HS_SIWU: begin
+			if (hs_cnt!=0) hs_cnt<=hs_cnt-1'b1;
+			else begin hs_siwu<=1; hs_sent<=0; hs_st<=HS_IDLE; end
+		end
+		default: hs_st<=HS_IDLE;
+		endcase
+	end
+end
+// The hat's pins. Data bits 3-7 also drive the OLED (from displayin) while the hat isn't using them: while USB2 is
+// off, the hat's clock doesn't run, and the hat link isn't reading or writing (the schematic had this mux, on do_usb).
+wire [7:0] hat_slowout = hs_owns ? hs_dout : usb_dataio_slow;
+wire [7:0] hat_slowpins = {(do_usb || hs_active) ? hat_slowout[7:3] : displayin, hat_slowout[2:0]};
+wire hat_drive = hatsync ? drive60 : !hs_rdbus;
+assign usb_dataio = hat_drive ? (hatsync ? usb_dataio_fast : hat_slowpins) : 8'bz;
+assign usb_wr = hatsync ? usb_wr_fast : (usb_wr_slow & hs_wr);
+assign usb_siwu = hatsync ? usb_siwu_fast : (usb_siwu_slow & hs_siwu);
+assign usb_rd = hatsync ? rd60 : hs_rd;
+assign usb_oe = hatsync ? oe60 : 1'b1;
   
   //I2C, from https://eewiki.net/pages/viewpage.action?pageId=10125324
   // Requests come from the main always block through i2cgo (with i2c_addr, i2cdata etc. set, and left alone until
