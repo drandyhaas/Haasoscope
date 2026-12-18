@@ -112,9 +112,10 @@ def section(fast, ser):
                 if r is None: touts += 1
                 else: flat += r[0]; odd0 += r[1]
         check(touts == 0 and flat == nev * nb, f'normal data: {nev} events{" from each board" if nb > 1 else ""}, {nev / (time.perf_counter() - t0):.1f}/s, timed out {touts}, without the test pattern {flat}')
-        # (with averaging on, the first sample written after the trigger is primed can be a partial sum, about
-        # 1/2^downsample of the rest: it's the event's sample 0 when the trigger comes at once, as with a fast rate)
-        if odd0: print(f'  NOTE  sample 0 far from the rest (averaging on, downsample {d.downsample}) in {odd0} of {nev * nb - touts} events', flush=True)
+        # (before firmware 37, with averaging on, the first sample written after the trigger is primed could be a
+        # partial sum, 1/2^downsample of the rest: the event's sample 0 when the trigger came at once, as at a high rate)
+        if d.minfirmwareversion >= 37: check(odd0 == 0, f'sample 0 like the rest in every event ({odd0} not; averaging {"on" if d.dohighres else "off"}, downsample {d.downsample})')
+        elif odd0: print(f'  NOTE  sample 0 far from the rest (averaging on, downsample {d.downsample}) in {odd0} of {nev * nb - touts} events: a partial sum, fixed in firmware 37', flush=True)
         quiet(d.toggledousb) # USB2 readout off (the GUI's USB2 box): events come back as 153's answers, over the hat
         d.ser.write(bytes([131, 6, 0x50])); time.sleep(0.02)
         if highres: d.ser.write(bytes([143])); time.sleep(0.02)

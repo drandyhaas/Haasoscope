@@ -5,7 +5,7 @@
 // serial port, and the replies must come back from the hat (and those to serial commands from serial).
 `timescale 1ns/1ps
 module tb;
-	localparam VERSION = 36; // (147's answer)
+	localparam VERSION = 37; // (147's answer)
 	reg clk=0; always #10 clk=~clk;
 	integer errors=0;
 	task check(input [8*100-1:0] what, input integer cond); begin

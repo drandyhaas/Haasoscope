@@ -20,7 +20,8 @@ usage: python host_check.py
             become a command); I2C reads make the board active the way it knows (30+board before 17); before 27 I2C
             writes go twice, and the gain port is read back and set again if a switch was lost; before 25 each serial
             event is read twice and used when two copies agree (it's dropped if none do), and before 26 channel 0's
-            stale sample 0 is replaced; before 32 a command waits while a board may be waiting for a trigger (a
+            stale sample 0 is replaced; before 37, with averaging on and downsampling, every channel's sample 0 (a
+            partial sum when the trigger came at once) is replaced; before 32 a command waits while a board may be waiting for a trigger (a
             request doesn't); before 20 the modes a run changes are noted, and turned back at the next startup if it
             crashed and the board wasn't power cycled (a warning if it can't tell); and a board that doesn't answer
             its version at startup is asked again, once its hat's port is read and it has stopped waiting.
@@ -233,8 +234,9 @@ class Copies(FakeSer): # a board that sends the copies of an event in turn, one 
         for r in (10, 51, 153): self.answers[r] = lambda: self.copies.pop(0) if self.copies else b''
 def event(n, seed, first=0):
     e = bytearray(np.random.default_rng(seed).integers(0, 256, n, dtype=np.uint8)); e[0] = first; return bytes(e)
-def readevent(copies, autorearm=False, fw=5):
+def readevent(copies, autorearm=False, fw=5, highres=False, ds=2):
     d = scope(fw); d.ser = Copies(copies); d.autorearm = autorearm; d.dousb = False; d.timedout = False
+    d.dohighres = highres; d.downsample = ds
     with contextlib.redirect_stdout(io.StringIO()): d.getdata(0)
     return d
 good = event(2048, 1, 7)
@@ -254,6 +256,13 @@ t = sum(good) & 0xffff
 d = readevent([good + bytes([t & 255, t >> 8])], fw=26)
 check(d.ser.written == [bytes([153, 0])] and bytes(d.ydata[0][:1].view(np.uint8)) == good[:1],
       '  firmware 26 (a checksum since 25, and sample 0 right): read once, sample 0 kept')
+for fw, hr, ds, fixed in ((36, True, 2, True), (37, True, 2, False), (36, False, 2, False), (36, True, 0, False)):
+    d = readevent([good + bytes([t & 255, t >> 8])], fw=fw, highres=hr, ds=ds)
+    first = [int(d.ydata[c].view(np.uint8)[0]) for c in range(4)]
+    want = [good[c * 512 + fixed] for c in range(4)]
+    check(not d.timedout and first == want and all(good[c * 512] != good[c * 512 + 1] for c in range(4)),
+          f'  firmware {fw}, averaging {"on" if hr else "off"}, downsample {ds}: every channel\'s sample 0 '
+          + ('replaced by its sample 1 (a partial sum before 37)' if fixed else 'kept'))
 
 d = scope(30); waited = []
 d.ser = L.HoldingPort(d.ser, d); d.waitforboardidle = lambda: (waited.append(1), d.boarddeaf.clear())

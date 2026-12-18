@@ -292,10 +292,15 @@ reg [23:0] downsamplecounter;//max downsample is 22
 reg [maxhighres:0] highrescounter;//for counting highres
 wire downsamplego;
 assign downsamplego = downsamplecounter[downsample2] || downsample2==0; // pay attention to sample when downsamplego is true
+// A start restarts the averaging and the downsample count (INIT, below), but in that cycle downsamplego still comes from
+// the count before. Acting on it then wrote a partial sum: one sample, shifted as if it were 2^downsample (a quarter
+// of the signal at downsample 2), which was the event's first sample when the trigger came at once (fixed in v37).
+reg dsgo;
 always @(posedge clk_flash) begin
 	nsmp2<=nsmp;//to pass timing
 	triggertype2<=triggertype;//to pass timing
 	downsample2<=downsample;//to pass timing
+	dsgo = downsamplego && !(state==INIT && startAcquisition2 && downsample2!=0);
 	
 	case (state)
 	INIT: begin // this is the beginning... wait for the go-ahead to start acquiring the pre-trigger samples
@@ -345,7 +350,7 @@ always @(posedge clk_flash) begin
 		highres2=highres2+data_flash2_reg;
 		highres3=highres3+data_flash3_reg;
 		highres4=highres4+data_flash4_reg;
-		if (downsamplego || highrescounter[maxhighres]) begin
+		if (dsgo || highrescounter[maxhighres]) begin
 			highrescounter=0;
 			if (downsample2>maxhighres) begin			
 				dout1=highres1>>maxhighres;
@@ -371,7 +376,7 @@ always @(posedge clk_flash) begin
 		dout3=data_flash3_reg;
 		dout4=data_flash4_reg;
 	end
-	if (downsamplego) begin // increment the write address (store new data) every 1/2^downsample samples
+	if (dsgo) begin // increment the write address (store new data) every 1/2^downsample samples
 		downsamplecounter=1;
 		if(Acquiring) wraddress <= wraddress + 1;
 		if(PreOrPostAcquiring) samplecount <= samplecount + 1;

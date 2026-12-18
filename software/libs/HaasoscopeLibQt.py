@@ -2214,6 +2214,11 @@ class Haasoscope():
                 # Before firmware 26 the first byte of an event (serial or slow USB2) went out before the board's RAM had
                 # its value: channel 0's sample 0 is the value read last, from before. Show the next sample's instead.
                 self.ydata[0] = self.ydata[0].copy(); self.ydata[0][0] = self.ydata[0][1]
+            if self.minfirmwareversion<37 and self.dohighres and self.downsample>0:
+                # Before firmware 37, with averaging on, an acquisition's first sample could be a partial sum (one
+                # sample, shifted as if it were 2^downsample of them: a quarter of the signal at downsample 2), and it's
+                # the event's sample 0 when the trigger came at once. Show each channel's sample 1 there instead.
+                for c in range(num_chan_per_board): self.ydata[c] = self.ydata[c].copy(); self.ydata[c][0] = self.ydata[c][1]
             if self.checkfastusbwriting and (rsltslow is None or len(rsltslow)<self.num_bytes):
                 print("fast USB2 cross-check: no whole serial copy of the event (",0 if rsltslow is None else len(rsltslow),"bytes)")
             elif self.checkfastusbwriting:
