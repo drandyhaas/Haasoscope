@@ -1,6 +1,6 @@
 """Triggers between boards (issue 90): a chain of 2 boards on the first board's serial port, raw serial, firmware 32+.
 
-usage: python chain_trigger_check.py PORT [nevents]
+usage: python chain_trigger_check.py PORT [nevents] [--signal [--save=FILE.npz]]
 
 The ADCs' test pattern is a ramp, one count per sample at downsample 0, so a sample's value tells its time (mod 256
 samples). Normal triggering on a rising edge through 128: on its own ramp, a board triggers once every 256 samples.
@@ -13,14 +13,41 @@ samples). Normal triggering on a rising edge through 128: on its own ramp, a boa
   same in every event (a trigger caught a clock early or late now and then would mean the timing between the boards is
   marginal). It is printed, with the one-way delays if they are equal.
 The ADCs are turned off at the end, and the boards left in their 147 (reset) state.
+
+With --signal, a real signal instead: the same square wave (or any signal with clear edges, a few MHz or slower) into
+an input of each board through a T, with equal cables. The library sets the boards up; the input with the signal is
+found on each board (with the rolling trigger), and each board in turn triggers on it, on that input only. The edge
+is timed in both boards' events to a fraction of a sample (where it crosses the board's own midpoint, interpolated).
+- The board that triggered has the edge at its trigger point (within a sample) in every event.
+- The other board's edge, minus the first's (each from its own trigger point), is the same in every event (a hop
+  caught a clock early or late would move it a whole sample). It is how far apart the two boards' traces are shown,
+  for a signal that reaches both at the same time: the hop's whole clocks, less the difference in the two boards'
+  sampling times and inputs.
+- The two directions' offsets add up to minus the round trip, which doesn't depend on the boards' sampling times:
+  it must be a whole number of samples (the test pattern gives 3).
 """
-import sys, time
+import os, sys, io, contextlib, time
 import numpy as np
 from serial import Serial
 
-port = sys.argv[1]; nev = int(sys.argv[2]) if len(sys.argv) > 2 else 20
-ser = Serial(port, 1500000, timeout=0.5, stopbits=2)
+args = [a for a in sys.argv[1:] if not a.startswith('--')]
+opts = dict((a[2:].split('=', 1) + ['1'])[:2] for a in sys.argv[1:] if a.startswith('--'))
+port = args[0]; signal = 'signal' in opts
+nev = int(args[1]) if len(args) > 1 else (100 if signal else 20)
 nb = 2
+if signal: # the library sets the boards up (gains, offsets, ADCs), over serial, with no USB2
+    sw = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    sys.path.insert(0, sw); os.chdir(sw)
+    import libs.HaasoscopeLibQt as L
+    L.num_board = nb
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        d = L.Haasoscope(); d.serport = port; d.usbport = []
+        d.openusbports = lambda: False; d.openfastusbports = lambda: False
+        ok = d.setup_connections() and d.init()
+        d.ser.close() # (not d.cleanup(), which would shut the ADCs down)
+    if not ok: print(out.getvalue()[-3000:]); print('the library init failed'); sys.exit(1)
+ser = Serial(port, 1500000, timeout=0.5, stopbits=2)
 nfail = 0
 def check(ok, text):
     global nfail
@@ -59,7 +86,105 @@ def channels(b, on): # turn board b's 4 channels' triggering on or off (130 togg
     time.sleep(0.02); s = settings(b)
     return s is not None and (s[3] >> 4) == (15 if on else 0)
 
+def setchannels(b, mask): # board b's channels that trigger: those in mask
+    s = settings(b)
+    if s is None: return False
+    for c in range(4):
+        if (s[3] >> 4 >> c & 1) != (mask >> c & 1): cmd(130, 4 * b + c)
+    time.sleep(0.02); s = settings(b)
+    return s is not None and (s[3] >> 4) == mask
+def chans(r): # an event's 4 channels, as ints
+    n = len(r) // 4
+    return [np.frombuffer(r[c * n:(c + 1) * n], dtype=np.uint8).astype(float) for c in range(4)]
+def crossings(x, level): # where x crosses level, interpolated between samples, and which way
+    a = x[:-1] - level; b = x[1:] - level
+    i = np.nonzero((a < 0) != (b < 0))[0]
+    return i + a[i] / (a[i] - b[i]), np.sign(b[i] - a[i])
+
+def fundamental(x): # the frequency (cycles a sample) of x's strongest tone, from its spectrum's peak, refined
+    y = (x - x.mean()) * np.hanning(len(x)); m = np.abs(np.fft.rfft(y)); k = int(np.argmax(m[1:])) + 1
+    a, b, c = np.log(m[k - 1:k + 2] + 1e-9); k += 0.5 * (a - c) / (a - 2 * b + c)
+    return k / len(x)
+def phase(x, f): # the phase of x's tone at frequency f (a least-squares fit of a cosine and a sine, and a constant)
+    n = np.arange(len(x)); w = 2 * np.pi * f * n
+    A = np.stack([np.cos(w), np.sin(w), np.ones(len(x))], 1); a, b, c = np.linalg.lstsq(A, x, rcond=None)[0]
+    return np.arctan2(-b, a)
+
+def signalchecks():
+    cmd(124, 0); cmd(129, 0, 0); cmd(122, 4, 0); time.sleep(0.05) # downsample 0, plain edges, 1024 samples
+    s = settings(0); tp = s[6] | s[7] << 8
+    print('trigger point', tp)
+    cmd(101); time.sleep(0.05) # (the rolling trigger: events whatever the threshold, for the baseline)
+    ev = events(); cmd(102); time.sleep(0.25)
+    if not all(ev): check(False, f'events with the rolling trigger: {[len(r) for r in ev]} bytes'); return
+    span = lambda ev: min(max(x.max() - x.min() for x in chans(r)) for r in ev)
+    if span(ev) <= 40: # (a burst, between two: trigger on every channel near the baseline until an event has the signal)
+        base = int(np.mean([np.median(chans(r)[c]) for r in ev for c in range(4)]))
+        setchannels(0, 15); setchannels(1, 15)
+        for t in (base - 20, base + 20, base - 40, base + 40):
+            cmd(127, max(1, min(254, t))); time.sleep(0.02); ev = events()
+            if all(ev) and span(ev) > 40: break
+        setchannels(0, 0); setchannels(1, 0)
+    sig = []; mids = []
+    for b in range(nb):
+        xs = chans(ev[b]); ptp = [x.max() - x.min() for x in xs]; c = int(np.argmax(ptp)); x = xs[c]
+        lo, hi = np.percentile(x, 2), np.percentile(x, 98)
+        print(f'board {b}: the signal on channel {c}: levels {lo:.0f} and {hi:.0f} (counts; the other channels\' spans '
+              f'{[int(p) for i, p in enumerate(ptp) if i != c]})' + (' - clipped' if x.min() == 0 or x.max() == 255 else ''))
+        sig.append(c); mids.append((lo + hi) / 2)
+        check(hi - lo > 40, f'board {b}: a signal with a span of {hi - lo:.0f} counts (more than 40)')
+    thr = int(round(sum(mids) / nb)); cmd(127, thr); time.sleep(0.02)
+    off = {}; saved = {}
+    for src in (1, 0):
+        other = 1 - src
+        ok = setchannels(src, 1 << sig[src]) and setchannels(other, 0)
+        print(f'only board {src}\'s channel {sig[src]} triggers (threshold {thr}):')
+        at = []; dd = []; dp = []; missing = 0; saved[src] = []
+        for e in range(nev):
+            ev = events()
+            if not all(ev): missing += 1; continue
+            ts, ds = crossings(chans(ev[src])[sig[src]], mids[src])
+            to, do = crossings(chans(ev[other])[sig[other]], mids[other])
+            if not len(ts) or not len(to): missing += 1; continue
+            k = np.argmin(abs(ts - tp)); same = do == ds[k]
+            if not same.any(): missing += 1; continue
+            j = np.argmin(abs(np.where(same, to, 1e9) - ts[k]))
+            at.append(ts[k] - tp); dd.append(to[j] - ts[k])
+            xs_, xo_ = chans(ev[src])[sig[src]], chans(ev[other])[sig[other]]; f = fundamental(xs_)
+            saved[src].append(np.stack([chans(ev[b])[sig[b]] for b in range(nb)]).astype(np.uint8))
+            per = 1 / f; dt = (phase(xs_, f) - phase(xo_, f)) / (2 * np.pi * f) # (board other's waveform this much later)
+            dp.append((dt + per / 2) % per - per / 2)
+        check(ok and missing == 0, f'board {other} sent every event, triggered by board {src}, with the edge in both: {len(dd)} of {nev}')
+        if not dd: continue
+        at = np.array(at); dd = np.array(dd); dp = np.array(dp)
+        check(at.max() - at.min() < 1.5, f'board {src}\'s edge at its trigger point: {at.min():+.2f} to {at.max():+.2f} samples from it')
+        print(f'  the signal: {1000 / (8 * per):.4f} MHz; one edge each, interpolated: board {other}\'s minus board {src}\'s '
+              f'{dd.mean():+.2f} samples (rms {dd.std():.2f}: a sharp edge can only be placed within a sample)')
+        check(dp.max() - dp.min() < 0.5, f'board {other}\'s waveform minus board {src}\'s, from their phases over the whole event, '
+              f'the same every time: {dp.mean():+.3f} samples ({8 * dp.mean():+.2f} ns), {dp.min():+.3f} to {dp.max():+.3f} (rms {dp.std():.3f})')
+        print('    ' + '  '.join(f'{v:+.2f}:{c}' for v, c in zip(*np.unique(np.round(dp * 4) / 4, return_counts=True))) + '  (to 1/4 sample: events)')
+        off[src] = dp.mean()
+    if len(off) == 2:
+        rt = -(off[0] + off[1])
+        check(abs(rt - round(rt)) < 0.25, f'the round trip, from the two: {rt:.2f} samples, a whole number ({round(rt)})')
+        print(f'  so for a signal that reaches both boards at once, the traces are shown {abs(off[1]) * 8:.1f} ns apart when board 1 '
+              f'triggers (board 0\'s {"earlier" if off[1] < 0 else "later"}), {abs(off[0]) * 8:.1f} ns when board 0 does')
+    setchannels(0, 0); setchannels(1, 0)
+    if opts.get('save'): # each direction's events: [event, board, sample] of the signal's channel, and the midpoints
+        np.savez(opts['save'], src1=np.array(saved.get(1, [])), src0=np.array(saved.get(0, [])), tp=tp, mids=np.array(mids))
+        print('saved the events in', opts['save'])
+
 cmd(100); time.sleep(0.3); ser.reset_input_buffer()
+if signal:
+    try:
+        print('firmware', d.minfirmwareversion, '(the lowest of the boards)') # (not 147 here: it resets the gain relays)
+        signalchecks()
+    finally:
+        for b in range(nb): cmd(53, b); ask(147) # (normal settings again)
+        cmd(136, 2, 0x20, 0x13, 0xff, 0, 200); time.sleep(0.05) # the ADCs off
+        ser.close()
+    print('all checks OK' if nfail == 0 else f'{nfail} checks FAILED')
+    sys.exit(1 if nfail else 0)
 cmd(0); cmd(20 + nb - 1); time.sleep(0.02) # IDs 0 and 1, board 1 the last
 vs = []
 for b in range(nb): cmd(53, b); v = ask(147); vs.append(v[0] if v else None)
