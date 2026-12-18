@@ -1,6 +1,6 @@
-# Haasoscope v24–v36 improvements
+# Haasoscope v24–v37 improvements
 
-In four days (December 15–18, 2026) the board's firmware went from v24 to v36, with the Python software alongside. A board with a USB2 hat now needs no serial cable and updates its own firmware, with the factory image kept as a fallback. Events read over serial are checksummed and the board's settings read back, so a lost or garbled byte no longer reaches the display or goes unnoticed.
+In four days (December 15–18, 2026) the board's firmware went from v24 to v37, with the Python software alongside. A board with a USB2 hat now needs no serial cable and updates its own firmware, with the factory image kept as a fallback. Events read over serial are checksummed and the board's settings read back, so a lost or garbled byte no longer reaches the display or goes unnoticed.
 
 | Key figure | |
 |---|---|
@@ -12,13 +12,13 @@ In four days (December 15–18, 2026) the board's firmware went from v24 to v36,
 
 ## Still open
 
-- **Issue 87:** in fast USB2 the hat's data pins and RD# miss the FT232H's setup time in timing analysis: RD# by 1.94 ns at the slow 85 °C corner and 1.14 ns at slow 0 °C, now that the model includes the board's traces, the hat clock's delay and the pins' loads (v36). The hat's reads and writes run clean on the bench; RD# can't be fixed in firmware on this board. Next board revision: route the hat's clock to pin 90, a clock pin, with a short trace.
-- **Issue 90:** several boards, each with its own hat, are so far tested only against a simulated chain.
+- **Issue 87:** in fast USB2 the hat's data pins and RD# miss the FT232H's setup time in timing analysis: RD# by 1.96 ns at the slow 85 °C corner and 1.16 ns at slow 0 °C, now that the model includes the board's traces, the hat clock's delay and the pins' loads (v37). The hat's reads and writes run clean on the bench; RD# can't be fixed in firmware on this board. Next board revision: route the hat's clock to pin 90, a clock pin, with a short trace.
+- **Issue 90:** two chained boards, each with its own hat, pass the hat checks, a lost clock and firmware updates through the chain; still to do are the startup check and the serial-cable tests with several boards, and the timing of triggers between boards.
 - **Issue 89:** the mini-screen checks on a board.
-- A real power cycle into an updated firmware image hasn't been tried yet. The FPGA is 94% full (7,551 logic elements).
+- The FPGA is 94% full (7,545 logic elements).
 - The workarounds for v8 boards are checked only against a fake board: there's no v8 board on the bench.
 
-## Thirteen firmware versions
+## Fourteen firmware versions
 
 | Version | Headline |
 |---|---|
@@ -35,6 +35,7 @@ In four days (December 15–18, 2026) the board's firmware went from v24 to v36,
 | v34 | Firmware updates over serial |
 | v35 | Commands over the hat |
 | v36 | Hat flushes (SIWU#) to the datasheet |
+| v37 | Averaging's first sample right |
 
 ## The USB2 hat runs the board on its own
 
@@ -75,7 +76,7 @@ Limits, watches and resets at startup.
 | Out-of-range arguments limited | v28, v29, v32 | 120 outside 1–2047 left the board deaf until a power cycle; 121/122 turned 9000 into 808 and 8200 into 8 |
 | Trigger fixes | v28 | External trigger delays 13–31, and same-channel coincidence, never fired; now they do |
 | 147 resets the gain relays | v28 | The relays and the FPGA agree after a reset |
-| Logic held idle while the PLL is unlocked; safe state machines | v30 | A glitching clock can't leave the board in a stray state |
+| Logic held idle while the PLL is unlocked; safe state machines | v30 | A glitching clock can't leave the board in a stray state; when the board giving it its clock rebooted, a second board kept all 31 of its settings and answered at once |
 | ADCs and port expanders reset and checked at startup | software | A garbled command no longer lasts until a power cycle (ADCs sending only 255s, LEDs dead); about 0.4 s more at startup |
 | ADCs off at power-up | v32 | A reloaded or power-cycled board doesn't sit there heating up |
 | Hat's write line idle at power-up; all pins locked | v29 | No junk byte written to the hat; a recompile can't move an output onto a wired pin |
@@ -88,6 +89,7 @@ No JTAG cable, and a factory image to fall back on.
 |---|---|---|
 | Two images in the flash, updates over serial | v34 | The factory image stays as a fallback if an update fails; `update_firmware.py` and File > Update firmware in the GUI |
 | Updates over the hat | v35 | **5 s per board**, against 18 s over serial |
+| Updates through a chain | v35 | Two chained boards, each with its hat, updated in 19 s, sent back to their factory images (`--factory`) and updated again; a power cycle loads the updated image |
 
 ## Smaller logic, steadier timing
 
@@ -100,7 +102,7 @@ Space freed by the mini-screen paid for updates and the hat link.
 | ADC data captured in the I/O cells | v31 | The ADC sampling point no longer moves between builds |
 | ADC data timing set to the middle of the window | software | From 1–1.5 ns of margin on one side to no bad samples within ±1.5 ns |
 | Hat timing constraints from the datasheet | v33 | Were 1 ns placeholders, with outputs missing by 3.2 ns; now short by 0.28 ns, at the slow 85 °C corner only (issue 87) |
-| Hat timing modelled with the board's traces, the hat clock's delay and the pins' loads | v36 | The analysis shows the real margins (RD# short by 1.94 ns at slow 85 °C, issue 87); OE#, timed over its two clocks, passes with 15.5 ns to spare |
+| Hat timing modelled with the board's traces, the hat clock's delay and the pins' loads | v36 | The analysis shows the real margins (RD# short by 1.94 ns at slow 85 °C, 1.96 in v37's build, issue 87); OE#, timed over its two clocks, passes with 15.5 ns to spare |
 | Scoped timing constraints; clock-crossing fixes | v30 | Paths left untimed by mistake are now checked |
 | Build for the production chip (10M08SAE144C8G) | v34 | Same image and timing as the engineering-sample build; closes issue 92 |
 
@@ -114,6 +116,7 @@ Software fixes to the measurements themselves.
 | Oversampling fixes | software | Clipped samples flipped to the opposite rail (322 in a test), a ±20 signal came out as ±50, and a channel's trigger was mixed up; all fixed |
 | Recorded sample periods and times | software | Were wrong when zoomed, oversampled or resampled, and HDF5 times changed units with the zoom; now right for each channel, always in ns |
 | Calibrations with several boards | software | Each file was applied to another board's channels; existing files now work in any chain |
+| Averaging's first sample | v37, software | With averaging on, an event triggered at once could start with a partial sum: a quarter of the signal at downsample 2, in 120 of 800 events on two boards with a noisy input; now 0 of 800. For older firmware, including v8 boards', the software shows sample 1's value there |
 
 ## Older boards work with this software
 
@@ -142,8 +145,8 @@ Fixes, cleanup and 12 test scripts.
 | GUI fixes | software | Persist no longer stops acquisition; the info panel runs; the USB2 box works with normal trigger; the controls show the real settings; no crashes from bad calibration files or missing decode support; unattended runs return exit codes |
 | Trigger board support removed | v33 | The trigger output is kept; the GUI and library are simpler |
 | Cleanup | software | Dead firmware and Python 2 files removed (the build is byte-identical); new `board_info.py`; install notes updated |
-| Test scripts in `software/tests` | tests | 12 of them: firmware, readout, lock-in, GUI, oversampling, host, clock, ADC timing, init, USB2, hat and hat stress, each printing OK or FAIL; plus simulations of the firmware updater and the hat link |
+| Test scripts in `software/tests` | tests | 13 of them: firmware, readout, lock-in, GUI, oversampling, host, clock, ADC timing, init, USB2, hat (one board or a chain), hat stress and a lost clock, each printing OK or FAIL; plus simulations of the firmware updater, the hat link and the averaging |
 
 ---
 
-Commits from 10703c3 on master, through v36 and the older-board workarounds. Measurements are from one board on the bench at room temperature.
+Commits from 10703c3 on master, through v37 and the older-board workarounds. Measurements are from one board, or two chained, on the bench at room temperature.
