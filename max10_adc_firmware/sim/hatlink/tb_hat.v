@@ -1,10 +1,11 @@
-// Simulation of the USB2 hat as a command link (firmware 35; see run.sh): the decoder (serialprocessor.v, with
+// Simulation of the USB2 hat as a command link (firmware 35+; see run.sh): the decoder (serialprocessor.v, with
 // flashupdate.v and models of the flash IPs) and a model of the hat's FT232H in its 245 FIFO modes, asynchronous (slow
 // USB2: the PC's serial port driver) and synchronous (fast USB2, with its 60 MHz clock), checked against the
-// datasheet's timings (docs/USB2 FT232H.pdf, tables 4.1 and 4.2). The host's commands go to the hat as they would to the
+// datasheet's timings (docs/USB2 FT232H.pdf, tables 4.1 and 4.2, and SIWU# low for 250 ns with no byte written meanwhile, 4.12). The host's commands go to the hat as they would to the
 // serial port, and the replies must come back from the hat (and those to serial commands from serial).
 `timescale 1ns/1ps
 module tb;
+	localparam VERSION = 36; // (147's answer)
 	reg clk=0; always #10 clk=~clk;
 	integer errors=0;
 	task check(input [8*100-1:0] what, input integer cond); begin
@@ -47,6 +48,13 @@ module tb;
 	end endtask
 	task perror(input [8*80-1:0] what); begin perr=perr+1; if (perr<20) $display("hat model: %0s at %0t", what, $time); end endtask
 	always @(negedge usb_siwu) nsiwu=nsiwu+1;
+	// SIWU# (4.12): low for 250 ns or more, and only once writing has stopped (no byte written while it is low)
+	realtime siwufall=0; integer nsiwushort=0;
+	always @(negedge usb_siwu) siwufall=$realtime;
+	always @(posedge usb_siwu) if (siwufall>0) begin
+		if ($realtime-siwufall < 250) begin nsiwushort=nsiwushort+1; perror("SIWU# low under 250 ns (4.12)"); end
+		siwufall=0;
+	end
 	// contention: the board drives the data pins while the hat does
 	always @(posedge clk) if (mdrive && dut.hat_drive) begin contention=contention+1; if (contention<5) $display("contention at %0t", $time); end
 	always @(negedge clk60) if (mdrive && dut.hat_drive) begin contention=contention+1; if (contention<5) $display("contention at %0t", $time); end
@@ -67,6 +75,7 @@ module tb;
 	end
 	always @(negedge usb_wr) if (!sync) begin
 		wrfall=$realtime;
+		if (!usb_siwu) perror("WR# low while SIWU# is low (4.12)");
 		if (txe_n) perror("WR# low with TXE# high");
 		else if ($realtime-dchange < 5) perror("data changed under 5 ns before WR# low (T8)");
 		else if (^d === 1'bx) perror("write data not driven");
@@ -91,6 +100,7 @@ module tb;
 			fork begin #1 mdout=8'hxx; #6 mdout=(rxh<rxt) ? rxq[rxh] : 8'hee; end join_none // (the next byte, t5)
 		end
 		if (!usb_wr && !txe_n) begin
+			if (!usb_siwu) perror("a byte written while SIWU# is low (4.12)");
 			if (^d === 1'bx) perror("write data not driven"); else begin txq[ntx]=d; ntx=ntx+1; end
 		end
 		oe_was=usb_oe;
@@ -115,12 +125,12 @@ module tb;
 	task hatcmd(input [7:0] b); pcsend(b); endtask
 	task version_hat; begin
 		base=ntx; sbase=nsrx; s0=nsiwu; hatcmd(147); waithat(base+1, 20000);
-		check("147 to the hat: 35 back from the hat, nothing over serial", ntx==base+1 && txq[base]==35 && nsrx==sbase);
+		check("147 to the hat: the version back from the hat, nothing over serial", ntx==base+1 && txq[base]==VERSION && nsrx==sbase);
 		check("  and SIWU# after it", nsiwu>s0);
 	end endtask
 	task version_serial; begin
 		base=ntx; sbase=nsrx; sendbyte(147); repeat (2000) @(posedge clk);
-		check("147 over serial: 35 back over serial, nothing from the hat", nsrx==sbase+1 && srx[sbase]==35 && ntx==base);
+		check("147 over serial: the version back over serial, nothing from the hat", nsrx==sbase+1 && srx[sbase]==VERSION && ntx==base);
 	end endtask
 	integer t157;
 	task settings_hat; begin
@@ -130,7 +140,7 @@ module tb;
 	end endtask
 	task backtoback_hat; begin
 		base=ntx; hatcmd(147); hatcmd(160); hatcmd(147); hatcmd(157); waithat(base+42, 100000);
-		check("147 160 147 157 sent together: 1+14+1+26 bytes, in order", ntx==base+42 && txq[base]==35 && txq[base+15]==35 &&
+		check("147 160 147 157 sent together: 1+14+1+26 bytes, in order", ntx==base+42 && txq[base]==VERSION && txq[base+15]==VERSION &&
 			hsum16(base+1,12)==(txq[base+13]|(txq[base+14]<<8)) && hsum16(base+16,24)==(txq[base+40]|(txq[base+41]<<8)));
 	end endtask
 	// 162 frames (as tb_flash.v), sent to the hat back to back: no padding, as the hat holds the bytes while the flash writes

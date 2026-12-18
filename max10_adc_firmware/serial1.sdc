@@ -40,6 +40,9 @@ set_time_format -unit ns -decimal_places 3
 create_clock -name {clock_ext_osc} -period 20.000 -waveform { 0.000 10.000 } [get_ports {clock_ext_osc}]
 create_clock -name {scanclk} -period 100.000 -waveform { 0.000 50.000 } [get_registers {processor:inst|scanclk}]
 create_clock -name {usb_clk60} -period 16.666 -waveform { 0.000 8.333 } [get_ports {usb_clk60}]
+# The hat's CLKOUT at the FT232H's pin, which its datasheet times its signals from (a virtual clock). usb_clk60 is the
+# same clock at the board's pin 134, later by the traces (see Set Clock Latency).
+create_clock -name {hat_clk60} -period 16.666 -waveform { 0.000 8.333 }
 
 
 #**************************************************************
@@ -55,6 +58,12 @@ create_generated_clock -name {clk_mainadc2} -source [get_pins {inst15|altpll_com
 # Set Clock Latency
 #**************************************************************
 
+# The hat's CLKOUT takes 0.3-0.45 ns to reach pin 134 from the FT232H: 0.25 ns over the board's 37.7 mm trace (3 vias)
+# and about 0.1-0.2 ns over the hat's trace and the header (an estimate: the hat's layout isn't in this repository).
+# The FPGA then takes about 4 ns more to bring it to the registers (pin 134 isn't a clock pin), which the analysis
+# adds itself. (TimeQuest adds this latency to the I/O delays given against usb_clk60, but not to hat_clk60's.)
+set_clock_latency -source -early 0.3 [get_clocks {usb_clk60}]
+set_clock_latency -source -late 0.45 [get_clocks {usb_clk60}]
 
 
 #**************************************************************
@@ -83,26 +92,37 @@ if {$::quartus(nameofexecutable) == "quartus_fit"} {
 set_false_path -from [get_ports 232_in*]
 set_input_delay -clock { clk_50 } 1 [get_ports i2c_*]
 
-# The USB2 hat (FT232H) in fast mode, its synchronous 245 FIFO, timed against its 60 MHz CLKOUT (usb_clk60) with the
-# datasheet's numbers (docs/USB2 FT232H.pdf, table 4.1): TXE# and RXF# change 0-9 ns after CLKOUT (t4, t11), and the
-# write data and WR# must be set up 7.5 ns before it (t12, t14), with no hold (t13, t15); 0.4 ns more for the board's
-# traces. SIWU# is taken the same way. (They were 1 ns placeholders, so the fitter didn't work for them: the outputs
-# missed setup by up to 3.2 ns at the slow corner.) With their registers placed next to their pins (serial1.qsf), WR#
-# and SIWU# meet it; the data pins miss it by up to 0.28 ns at the slow 85 C corner only (they pass at slow 0 C): their
-# clock comes from pin 134, which can't drive a global clock, through 3.1 ns of routing across the chip, and the pins
-# are shared with the OLED (a mux). Registering them in the I/O cells would fix it, but slow mode uses the same pins
-# from clk_50, and the hat's clock only runs in fast mode. In slow mode (the asynchronous 245 FIFO, which has no CLKOUT) the
+# The USB2 hat (FT232H) in fast mode, its synchronous 245 FIFO, timed against its 60 MHz CLKOUT at the FT232H
+# (hat_clk60) with the datasheet's numbers (docs/USB2 FT232H.pdf, table 4.1): TXE# and RXF# change 0-9 ns after CLKOUT
+# (t4, t11), and the write data and WR# must be set up 7.5 ns before it (t12, t14), with no hold (t13, t15). SIWU# is
+# taken the same way. Every FT232H signal has a trace on the board and on the hat, with about the same load as CLKOUT's:
+# - The hat's outputs to the board: 9.4 ns, 0.4 ns more for their traces. Their loads slow them about as much as
+#   CLKOUT, so that cancels.
+# - The board's outputs to the hat: 8.6 ns before CLKOUT, 0.5 ns more for their traces (the longest, OE#: 51.5 mm on
+#   the board) and about 0.6 ns because CLKOUT's load (the traces, the header and the FPGA's pin, about 13 pF) delays it
+#   at the FT232H's pin after the chip's own clock, at which it samples (the FPGA's outputs take about 0.6 ns longer
+#   into 10 pF): an estimate, as the datasheet gives no load. Their own loads are in serial1.qsf (10 pF).
+# They were 1 ns placeholders, so the fitter didn't work for them, and then the datasheet's numbers with no load and no
+# board delays (the outputs missed setup by up to 0.28 ns at the slow 85 C corner). As it is modelled now (v36), RD#
+# misses setup by 1.94 ns at the slow 85 C corner and 1.14 ns at slow 0 C, the data pins by up to 1.93 and 1.13 ns,
+# WR# and SIWU# by up to 0.69 ns at 85 C (they pass at 0 C), and OE# passes (see its multicycle): issue 87. The board's
+# registers are placed next to their pins (serial1.qsf), but their clock comes from pin 134, which can't drive a
+# global clock, through about 3 ns of routing across the chip, and the pins are shared with the OLED (a mux).
+# Registering them in the I/O cells would help, but slow mode uses the same pins from clk_50, and the hat's clock only
+# runs in fast mode. The hat link has run without errors on the bench (tests/hat_stress.py), as real chips are
+# faster than the slow corner's model. In slow mode (the asynchronous 245 FIFO, which has no CLKOUT) the
 # same pins come from clk_50, paced by the state machine (WR# is low for many clocks): the 1 ns clk_50 delays below
 # are placeholders that only keep those paths timed. TXE# goes to clk_50 through a synchronizer.
-set_input_delay -clock { usb_clk60 } -max 9 {usb_txe_busy usb_rxf}
-set_input_delay -clock { usb_clk60 } -min 0 {usb_txe_busy usb_rxf}
+set_input_delay -clock { hat_clk60 } -max 9.4 {usb_txe_busy usb_rxf}
+set_input_delay -clock { hat_clk60 } -min 0 {usb_txe_busy usb_rxf}
 # Since v35 the hat also sends command bytes, on the same data pins (pin_*). In fast mode the board takes one at the
 # second clock edge after the one at which it sets OE# low, and the hat drives it from 9 ns after OE# low (t6) until
 # after the edge at which it sees RD# low, the one after that (t5): so a setup multicycle of 2 from the OE# edge, with
-# the delay from it (OE#'s own output delay, up to about 7 ns at the slow corner, the hat's 9 ns and the traces), and
+# the delay from it (OE#'s own output delay, up to 9.4 ns at the slow 85 C corner with its load, the hat's 9 ns and
+# the traces), and
 # the hold check at that edge. In slow mode (clk_50) the byte is taken after RD# has been low for 3 clocks: not timed
 # (usb_clk60 and clk_50 are asynchronous groups).
-set_input_delay -clock { usb_clk60 } -max 16.5 [get_ports pin_*]
+set_input_delay -clock { usb_clk60 } -max 19 [get_ports pin_*]
 set_input_delay -clock { usb_clk60 } -min 0 [get_ports pin_*]
 set_multicycle_path -setup -end 2 -from [get_ports pin_*] -to [get_registers {processor:inst|rx60byte[*]}]
 set_multicycle_path -hold -end 1 -from [get_ports pin_*] -to [get_registers {processor:inst|rx60byte[*]}]
@@ -143,20 +163,28 @@ set_output_delay -clock { clk_50 } 1 [get_ports i2c_*]
 set_max_delay -from [get_ports {clock_ext_osc clock_in}] -to [get_ports outclk_pin] 6.6
 
 set_output_delay -clock { clk_50 } 1 [get_ports pin_*]
-set_output_delay -clock { usb_clk60 } -max 7.9 [get_ports pin_*] -add_delay
-set_output_delay -clock { usb_clk60 } -min 0 [get_ports pin_*] -add_delay
+set_output_delay -clock { hat_clk60 } -max 8.6 [get_ports pin_*] -add_delay
+set_output_delay -clock { hat_clk60 } -min 0 [get_ports pin_*] -add_delay
 
 set_output_delay -clock { clk_mainadc } -1 [get_ports trigout*]
 set_output_delay -clock { clk_mainadc } -2 [get_ports trig_out*]
 
 set_output_delay -clock { clk_50 } -min 1 {usb_wr usb_siwu usb_pwrsv usb_oe usb_rd}
 set_output_delay -clock { clk_50 } -max 1 {usb_wr usb_siwu usb_pwrsv usb_oe usb_rd}
-set_output_delay -clock { usb_clk60 } -min 0 {usb_wr usb_siwu usb_oe usb_rd} -add_delay
-set_output_delay -clock { usb_clk60 } -max 7.9 {usb_wr usb_siwu usb_oe usb_rd} -add_delay
+set_output_delay -clock { hat_clk60 } -min 0 {usb_wr usb_siwu usb_oe usb_rd} -add_delay
+set_output_delay -clock { hat_clk60 } -max 8.6 {usb_wr usb_siwu usb_oe usb_rd} -add_delay
 # (usb_pwrsv is held high: nothing to time.) The data pins' output enable (drive60, in fast mode) changes a whole clock
 # before the hat drives them (OE# low) and after it stops (OE# high): a setup multicycle of 2.
 set_multicycle_path -setup -end 2 -from [get_registers {processor:inst|drive60}] -to [get_ports pin_*]
 set_multicycle_path -hold -end 1 -from [get_registers {processor:inst|drive60}] -to [get_ports pin_*]
+# OE# (oe60, fast mode only) goes low two clocks before RD# (USBFAST_RD1, RD3), and high two clocks before the board
+# drives the data pins again (RD4, RD6). The hat may see either change a clock late without harm: it still sees OE#
+# low before RD# low, it drives the data pins straight from OE# (t6, timed above from the OE# edge), and it has let
+# go of them before the board drives them. So a setup multicycle of 2, which OE# meets by about 15 ns (it would miss
+# a single clock by about 1 ns at the slow 85 C corner). Not RD#: the hat takes a byte at each edge where it sees RD#
+# low, so RD# going high a clock late would lose a byte.
+set_multicycle_path -setup -end 2 -from [get_registers {processor:inst|oe60}] -to [get_ports usb_oe]
+set_multicycle_path -hold -end 1 -from [get_registers {processor:inst|oe60}] -to [get_ports usb_oe]
 # clk_flash_out(_2) are the ADCs' clocks, from the PLL (through the global clock network) to their pins: clocks, not data
 # (they had output delays, and setup and hold multicycles of 2, which also relaxed hold by a whole cycle)
 set_false_path -to [get_ports {clk_flash_out clk_flash_out_2}]
@@ -166,7 +194,7 @@ set_false_path -to [get_ports {clk_flash_out clk_flash_out_2}]
 # Set Clock Groups
 #**************************************************************
 
-set_clock_groups -asynchronous -group {clock_ext_osc clk_slowadc10 clk_mainadc clk_50 clk_mainadc2} -group {usb_clk60}
+set_clock_groups -asynchronous -group {clock_ext_osc clk_slowadc10 clk_mainadc clk_50 clk_mainadc2} -group {usb_clk60 hat_clk60}
 
 #**************************************************************
 # Set False Path

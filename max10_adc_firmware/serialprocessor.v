@@ -1131,7 +1131,7 @@ clock_in, clk_adc, pll_locked, displayin);
 				end
 				else begin
 					ioCountToSend = 1;
-					data[0]=35; // this is the firmware version (28: 147 also resets the gain relays, SPI writes queued, slow ADC readout fixed, ext trigger delays up to 31, 4-channel coincidence; 29: 121/122 clamp their whole argument, USB2 hat write line idle from power-up, spare pins locked; 30: idle state machines while the PLL is unlocked, safe state machines, cleaner clock crossings; 31: ADC data captured in the I/O registers, narrower counters, 9x9 lock-in multiplies, 156 clock check; 32: a command ends the wait for a trigger, lock-in over the event's samples in 3 ms with a checksum, 157 settings readback, arguments checked, the ADCs off at startup; 33: trigger board support removed (trigout[0] pulses on each trigger in noselftrig mode too), OLED columns updated with the trigger anywhere in memory and drawn as they're read out (1,282 fewer LEs), pong start screen, fast USB2 events handed over with a request/acknowledge toggle, fast USB2 registers next to their pins; 34: firmware updates over serial, 160-164, with the factory image kept as a fallback; 35: commands and replies over the USB2 hat as well, so a board with a hat needs no serial cable)
+					data[0]=36; // this is the firmware version (28: 147 also resets the gain relays, SPI writes queued, slow ADC readout fixed, ext trigger delays up to 31, 4-channel coincidence; 29: 121/122 clamp their whole argument, USB2 hat write line idle from power-up, spare pins locked; 30: idle state machines while the PLL is unlocked, safe state machines, cleaner clock crossings; 31: ADC data captured in the I/O registers, narrower counters, 9x9 lock-in multiplies, 156 clock check; 32: a command ends the wait for a trigger, lock-in over the event's samples in 3 ms with a checksum, 157 settings readback, arguments checked, the ADCs off at startup; 33: trigger board support removed (trigout[0] pulses on each trigger in noselftrig mode too), OLED columns updated with the trigger anywhere in memory and drawn as they're read out (1,282 fewer LEs), pong start screen, fast USB2 events handed over with a request/acknowledge toggle, fast USB2 registers next to their pins; 34: firmware updates over serial, 160-164, with the factory image kept as a fallback; 35: commands and replies over the USB2 hat as well, so a board with a hat needs no serial cable; 36: SIWU# held low for 250 ns and never while a byte is written to the hat, which lost a reply byte about every 50 million; built with the hat pins' load and OE# timed over two clocks, issue 87)
 					state=WRITE1;
 				end
 				
@@ -1767,6 +1767,7 @@ clock_in, clk_adc, pll_locked, displayin);
 				usb_wr_slow<= 1;	
 				if(SendCount[ram_width+2:ram_width]==blockstosend) begin // it's 5 (or more) blocks including the logic analyzer info
 					rden = 0;
+					usb2counter = 0; // (times SIWU# in WRITE_USB_EXT5)
 					if (autorearm) begin
 						//tell them all to prime the trigger
 						get_ext_data=1;
@@ -1782,7 +1783,7 @@ clock_in, clk_adc, pll_locked, displayin);
 		WRITE_USB_EXT5: begin
 			usb_siwu_slow=0;//this sends out the data to the PC immediately, without waiting for the latency timer (16 ms by default!)
 			usb2counter<=usb2counter+1;
-			if( (usb2counter>8) ) begin // wait a few clock cycles (usb2counter was set to 0 in last state)
+			if( (usb2counter>13) ) begin // SIWU# low for 14 clocks, 280 ns (the FT232H needs 250 ns: see siwu60)
 				state=READ;
 				usb_siwu_slow=1;
 			end
@@ -1980,7 +1981,12 @@ reg [1:0] tx60req_s=0, rx60ack_s=0; // (synchronized to usb_clk60)
 reg [7:0] tx60byte=0; // (clk) a reply byte for the hat, stable while tx60req!=tx60ack
 reg [7:0] rx60byte=0; // a command byte from the hat, stable while rx60tgl!=rx60ack
 reg [20:0] tx60to=0;
-reg [6:0] siwu60=0; // counts down after a reply byte: SIWU# low for its last 3 clocks
+// SIWU# (Send Immediate) flushes the hat's buffer to the PC. The FT232H needs it low for 250 ns, and only once writing
+// has stopped (docs/USB2 FT232H.pdf, 4.12): a byte written while it is low can be lost (4 reply bytes in 204 million
+// were, with 3 clocks and a write allowed meanwhile, before v36). siwu60 counts down after a reply byte: SIWU# is low
+// for its last 16 clocks (267 ns), after 64 idle ones, and nothing is written (or read) meanwhile.
+reg [6:0] siwu60=0;
+wire siwu60low = (siwu60!=0 && siwu60<=7'd16);
 reg drive60=1, rd60=1, oe60=1; // the data pins driven, RD#, OE#
 reg [1:0] c60div=0; // (its bit 1 shows the hat link that this clock runs)
 // hatsync (clk) in usb_clk60: the pins are this writer's (see the hat link). Cleared at once when hatsync goes low, so
@@ -2004,7 +2010,7 @@ always @(posedge usb_clk60) begin
 	case (usb2state)
 		USBFAST_IDLE: begin
 			usb_wr_fast<=1;
-			usb_siwu_fast <= !(siwu60!=0 && siwu60<=3); // (flushes a reply's bytes to the PC: see USBFAST_TX1)
+			usb_siwu_fast <= !siwu60low; // (flushes a reply's bytes to the PC: see USBFAST_TX1)
 			if (siwu60!=0) siwu60<=siwu60-1'b1;
 			if (nsmp>0) nsmp2<=nsmp+fastusbpadding;
 			else nsmp2<=(2**ram_width)+fastusbpadding;
@@ -2013,6 +2019,7 @@ always @(posedge usb_clk60) begin
 			rdaddress_fast = wraddress_triggerpoint - triggerpoint - 2*(2**sendincrement);
 			usbdonecounterfast<=0;
 			if (!hatsync60[1]) ; // (the pins aren't this writer's yet)
+			else if (siwu60low) ; // (a flush in progress: no transfer until SIWU# is high again)
 			else if (usbreq_s[1]!=usback) begin // a request
 				usb2state<=USBFAST_BUSY;
 			end
@@ -2060,7 +2067,7 @@ always @(posedge usb_clk60) begin
 			end
 		end
 		USBFAST_DONE: begin
-			if (usbdonecounterfast>1) usb2state<=USBFAST_IDLE;// (holds SIWU# low for a few clocks)
+			if (usbdonecounterfast==4'd14) usb2state<=USBFAST_IDLE; // (holds SIWU# low for 16 clocks, 267 ns: see siwu60)
 			else usbdonecounterfast<=usbdonecounterfast+1;
 		end
 		// A reply byte (tx60byte): on the pins with WR# high, then WR# low until the hat takes it (TXE# low at the same
@@ -2073,7 +2080,7 @@ always @(posedge usb_clk60) begin
 			if (!usb_txe_busy || tx60to[20]) begin // taken (or the PC hasn't read the hat for 17 ms: dropped)
 				usb_wr_fast<=1;
 				tx60ack<=~tx60ack;
-				siwu60<=7'd64;
+				siwu60<=7'd80;
 				usb2state<=USBFAST_IDLE;
 			end
 			else tx60to<=tx60to+1'b1;
@@ -2116,7 +2123,7 @@ reg hs_rdbus=0; // the data pins let go, for the hat to drive
 reg hs_owns=0; // the data pins carry hs_dout
 reg hs_rd=1, hs_wr=1, hs_siwu=1;
 reg [7:0] hs_dout=0;
-reg [2:0] hs_cnt=0;
+reg [3:0] hs_cnt=0;
 reg [4:0] hs_idle=0;
 reg hs_sent=0; // a reply byte went to the hat since the last SIWU#
 reg [21:0] hs_to=0;
@@ -2153,7 +2160,7 @@ always @(posedge clk) begin
 				else hs_to<=hs_to+1'b1;
 			end
 			else if (hs_rxflow==3'd7 && !hat_rxvalid) begin hs_rdbus<=1; hs_active<=1; hs_st<=HS_R1; end
-			else if (hs_idle==5'd31) begin hs_siwu<=0; hs_cnt<=3'd3; hs_st<=HS_SIWU; end // (sends the reply to the PC now)
+			else if (hs_idle==5'd31) begin hs_siwu<=0; hs_cnt<=4'd13; hs_st<=HS_SIWU; end // (sends the reply to the PC now: SIWU# low for 14 clocks, 280 ns)
 		end
 		// a command byte: RD# low for 3 clocks (30 ns or more), the byte taken at the end (it is on the pins 14 ns after
 		// RD# low), and the pins driven again a clock after RD# goes high
@@ -2161,13 +2168,13 @@ always @(posedge clk) begin
 		HS_R2: hs_st<=HS_R3;
 		HS_R3: hs_st<=HS_R4;
 		HS_R4: begin hat_rxdata<=usb_dataio; hat_rxvalid<=1; hs_rd<=1; hs_st<=HS_R5; end
-		HS_R5: begin hs_rdbus<=0; hs_cnt<=3'd4; hs_st<=HS_IDLE; end // (RXF# is high for 49 ns or more after RD# goes high)
+		HS_R5: begin hs_rdbus<=0; hs_cnt<=4'd4; hs_st<=HS_IDLE; end // (RXF# is high for 49 ns or more after RD# goes high)
 		// a reply byte: on the pins a clock before WR# goes low (5 ns or more), WR# low for 2 clocks (30 ns or more), and
 		// held for a clock after it goes high (5 ns or more)
 		HS_W1: begin hs_wr<=0; hs_st<=HS_W2; end
 		HS_W2: hs_st<=HS_W3;
 		HS_W3: begin hs_wr<=1; hs_st<=HS_W4; end
-		HS_W4: begin hat_txpend<=0; hs_sent<=1; hs_cnt<=3'd3; hs_st<=HS_IDLE; end
+		HS_W4: begin hat_txpend<=0; hs_sent<=1; hs_cnt<=4'd3; hs_st<=HS_IDLE; end
 		HS_SIWU: begin
 			if (hs_cnt!=0) hs_cnt<=hs_cnt-1'b1;
 			else begin hs_siwu<=1; hs_sent<=0; hs_st<=HS_IDLE; end

@@ -179,6 +179,21 @@ set_instance_assignment -name WEAK_PULL_UP_RESISTOR ON -to usb_txe_busy
 set_instance_assignment -name WEAK_PULL_UP_RESISTOR ON -to usb_clk60
 set_instance_assignment -name WEAK_PULL_UP_RESISTOR ON -to digital_in7
 set_instance_assignment -name WEAK_PULL_UP_RESISTOR ON -to digital_in8
+# The hat's outputs each drive an FT232H input, its traces and its header (or the mini-screen, on data bits 3-7):
+# about 10 pF, an estimate (issue 87). Timing analysis and the fitter use it; with no load given they timed these
+# pins into nothing, about 0.6 ns too fast at the slow corner.
+set_instance_assignment -name BOARD_MODEL_FAR_C 10P -to usb_rd
+set_instance_assignment -name BOARD_MODEL_FAR_C 10P -to usb_wr
+set_instance_assignment -name BOARD_MODEL_FAR_C 10P -to usb_oe
+set_instance_assignment -name BOARD_MODEL_FAR_C 10P -to usb_siwu
+set_instance_assignment -name BOARD_MODEL_FAR_C 10P -to pin_105
+set_instance_assignment -name BOARD_MODEL_FAR_C 10P -to pin_110
+set_instance_assignment -name BOARD_MODEL_FAR_C 10P -to pin_111
+set_instance_assignment -name BOARD_MODEL_FAR_C 10P -to pin_113
+set_instance_assignment -name BOARD_MODEL_FAR_C 10P -to pin_114
+set_instance_assignment -name BOARD_MODEL_FAR_C 10P -to pin_118
+set_instance_assignment -name BOARD_MODEL_FAR_C 10P -to pin_119
+set_instance_assignment -name BOARD_MODEL_FAR_C 10P -to pin_122
 set_location_assignment PIN_89 -to digital_in2
 set_location_assignment PIN_90 -to digital_in3
 set_location_assignment PIN_91 -to digital_in4
