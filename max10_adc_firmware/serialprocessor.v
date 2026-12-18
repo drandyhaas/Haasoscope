@@ -198,6 +198,25 @@ clock_in, clk_adc, pll_locked, displayin);
   reg [7:0] hat_rxdata=0;
   reg hat_txreq_r=0; reg [7:0] hat_txdata_r=0; // txStartR && fromhat and txData, as registers (set at the end of the
   // main block, whose assignments to them are blocking)
+  // Each byte passed on to the next board (newcomdata, which processor_slave takes on its rising edge) waits in an
+  // 8-byte FIFO there, and goes at 1.5 Mbaud: 369 clocks a byte. Serial bytes come no faster, but the hat holds the
+  // host's bytes until they are read: so a board that isn't the last takes one only while fewer than 5 are counted
+  // here as not sent yet, each counted for 384 clocks, a little longer than it takes (so never fewer than are there).
+  // Before v38 a burst of more than 8 bytes into the hat lost bytes on the way down the chain.
+  localparam FWD_CLOCKS = 9'd384;
+  reg fwd_ncd=0, fwd_prev=0; reg [3:0] fwd_n=0; reg [8:0] fwd_t=FWD_CLOCKS; reg fwd_done, fwd_in;
+  wire fwd_room = imthelast || fwd_n < 4'd5;
+  // (newcomdata as the next board's link takes it at the next rising edge, read half a clock after it is set: the
+  // main block sets it with blocking assignments, so a simulation would otherwise see this clock's value or the last)
+  always @(negedge clk) fwd_ncd <= newcomdata;
+  always @(posedge clk) begin
+    fwd_prev <= fwd_ncd;
+    fwd_in = fwd_ncd && !fwd_prev; // (a byte passed on: processor_slave takes it at this edge)
+    fwd_done = fwd_n != 4'd0 && fwd_t == 9'd1; // (the byte being sent is out)
+    if (fwd_n == 4'd0 || fwd_done) fwd_t <= FWD_CLOCKS; else fwd_t <= fwd_t - 9'd1;
+    if (fwd_in && !fwd_done) begin if (fwd_n != 4'd15) fwd_n <= fwd_n + 4'd1; end
+    else if (fwd_done && !fwd_in) fwd_n <= fwd_n - 4'd1;
+  end
   reg hat_txpend=0; reg [7:0] hat_txbyte=0; // a reply byte the hat link hasn't sent yet
   reg slowev=0; // the main block is sending an event over slow USB2 (WRITE_USB_EXT*): its writer has the hat's pins
   reg hs_active=0; // the hat link is reading a command byte or sending a reply byte in slow mode: it has the pins
@@ -452,7 +471,7 @@ clock_in, clk_adc, pll_locked, displayin);
     // A command byte from the USB2 hat (the hat link holds one, in hat_rxdata) is taken like one from the serial
     // receiver, in the states that read bytes, in a clock without a serial byte. It is taken only then: the hat keeps
     // the host's bytes until they are read, while a serial byte is there for one clock only.
-    hatbyte = hat_rxvalid && (hat_take_tgl==hat_take_seen) && !rxReady &&
+    hatbyte = hat_rxvalid && (hat_take_tgl==hat_take_seen) && !rxReady && fwd_room &&
       ((state==READ && !rxpend) || state==READMORE || state==FLASHRX || state==WAITING);
     if (hatbyte) hat_take_tgl <= ~hat_take_tgl;
     rxReadyE = rxReady || hatbyte;
@@ -1131,7 +1150,7 @@ clock_in, clk_adc, pll_locked, displayin);
 				end
 				else begin
 					ioCountToSend = 1;
-					data[0]=37; // this is the firmware version (28: 147 also resets the gain relays, SPI writes queued, slow ADC readout fixed, ext trigger delays up to 31, 4-channel coincidence; 29: 121/122 clamp their whole argument, USB2 hat write line idle from power-up, spare pins locked; 30: idle state machines while the PLL is unlocked, safe state machines, cleaner clock crossings; 31: ADC data captured in the I/O registers, narrower counters, 9x9 lock-in multiplies, 156 clock check; 32: a command ends the wait for a trigger, lock-in over the event's samples in 3 ms with a checksum, 157 settings readback, arguments checked, the ADCs off at startup; 33: trigger board support removed (trigout[0] pulses on each trigger in noselftrig mode too), OLED columns updated with the trigger anywhere in memory and drawn as they're read out (1,282 fewer LEs), pong start screen, fast USB2 events handed over with a request/acknowledge toggle, fast USB2 registers next to their pins; 34: firmware updates over serial, 160-164, with the factory image kept as a fallback; 35: commands and replies over the USB2 hat as well, so a board with a hat needs no serial cable; 36: SIWU# held low for 250 ns and never while a byte is written to the hat, which lost a reply byte about every 50 million; built with the hat pins' load and OE# timed over two clocks, issue 87; 37: with averaging on, an acquisition's first sample is no longer a partial sum (a quarter of the signal at downsample 2), which it was in an event triggered at once)
+					data[0]=38; // this is the firmware version (28: 147 also resets the gain relays, SPI writes queued, slow ADC readout fixed, ext trigger delays up to 31, 4-channel coincidence; 29: 121/122 clamp their whole argument, USB2 hat write line idle from power-up, spare pins locked; 30: idle state machines while the PLL is unlocked, safe state machines, cleaner clock crossings; 31: ADC data captured in the I/O registers, narrower counters, 9x9 lock-in multiplies, 156 clock check; 32: a command ends the wait for a trigger, lock-in over the event's samples in 3 ms with a checksum, 157 settings readback, arguments checked, the ADCs off at startup; 33: trigger board support removed (trigout[0] pulses on each trigger in noselftrig mode too), OLED columns updated with the trigger anywhere in memory and drawn as they're read out (1,282 fewer LEs), pong start screen, fast USB2 events handed over with a request/acknowledge toggle, fast USB2 registers next to their pins; 34: firmware updates over serial, 160-164, with the factory image kept as a fallback; 35: commands and replies over the USB2 hat as well, so a board with a hat needs no serial cable; 36: SIWU# held low for 250 ns and never while a byte is written to the hat, which lost a reply byte about every 50 million; built with the hat pins' load and OE# timed over two clocks, issue 87; 37: with averaging on, an acquisition's first sample is no longer a partial sum (a quarter of the signal at downsample 2), which it was in an event triggered at once; 38: a board that isn't the last takes bytes from its hat only as fast as it can pass them on down the chain (a burst of more than 8 lost bytes on the way), and an event of the whole sample memory is in order and whole (its first sample was overwritten by a newer one, and in 1 event in 2^downsample it was the newest))
 					state=WRITE1;
 				end
 				

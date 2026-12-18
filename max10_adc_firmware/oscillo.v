@@ -113,7 +113,6 @@ end
 reg [ram_width-1:0] samplecount=0;
 output reg [ram_width-1:0] wraddress;
 output reg Acquiring;
-reg PreOrPostAcquiring;
 
 reg [7:0] data_flash1_reg; always @(posedge clk_flash) data_flash1_reg <= data_flash1;
 reg [7:0] data_flash2_reg; always @(posedge clk_flash) data_flash2_reg <= data_flash2; // no multiplexing
@@ -296,6 +295,7 @@ assign downsamplego = downsamplecounter[downsample2] || downsample2==0; // pay a
 // the count before. Acting on it then wrote a partial sum: one sample, shifted as if it were 2^downsample (a quarter
 // of the signal at downsample 2), which was the event's first sample when the trigger came at once (fixed in v37).
 reg dsgo;
+wire [ram_width-1:0] samplecount_next = samplecount + 1'b1; // (the count after this sample: 0 once the RAM is full)
 always @(posedge clk_flash) begin
 	nsmp2<=nsmp;//to pass timing
 	triggertype2<=triggertype;//to pass timing
@@ -308,7 +308,6 @@ always @(posedge clk_flash) begin
 			samplecount <= 0;
 			Acquiring <= 1; // start acquiring?
 			HaveFullData <= 0;
-			PreOrPostAcquiring <= 1; // preacquiring
 			downsamplecounter=1;
 			highrescounter=0;
 			highres1=0;
@@ -320,14 +319,12 @@ always @(posedge clk_flash) begin
 	end
 	PREACQ: begin // pre-trigger bytes acquired already?
 		if( (samplecount==triggerpoint) ) begin
-			PreOrPostAcquiring <= 0;
 			state=WAITING;
 		end
 	end
 	WAITING: begin
 		if(Trigger) begin // now we wait for the trigger, and then record the triggerpoint
 			AcquiringAndTriggered <= 1; // Trigger? Start getting the rest of the bytes
-			PreOrPostAcquiring <= 1;
 			wraddress_triggerpoint2 <= wraddress; // keep track of where the trigger happened
 			state=POSTACQ;
 		end
@@ -337,7 +334,6 @@ always @(posedge clk_flash) begin
 			Acquiring <= 0;
 			AcquiringAndTriggered <= 0;
 			HaveFullData <= 1;
-			PreOrPostAcquiring <= 0;
 			state=INIT;
 		end
 	end
@@ -379,7 +375,18 @@ always @(posedge clk_flash) begin
 	if (dsgo) begin // increment the write address (store new data) every 1/2^downsample samples
 		downsamplecounter=1;
 		if(Acquiring) wraddress <= wraddress + 1;
-		if(PreOrPostAcquiring) samplecount <= samplecount + 1;
+		// Count those writes up to the trigger point, and from the trigger's own clock to the end (state is this clock's
+		// already, set above). Before v38 the count's enable was a register set a clock late: at downsample 0 the count
+		// before the trigger went one over, and a trigger in a clock with a write wasn't counted, so 1 event in
+		// 2^downsample (at downsample 1 or more) was written a sample longer than it is read out: with the whole RAM
+		// read, its first sample was its newest.
+		if(Acquiring && (state==PREACQ || (state==POSTACQ && samplecount!=nsmp2))) begin
+			samplecount <= samplecount_next;
+			// The last sample: stop writing as the address moves past it. (The RAM writes while Acquiring is high, and
+			// POSTACQ sees the count a clock later: before v38 it wrote once more, at the next address, data an ADC clock
+			// newer than the last sample. With the whole RAM read, that was the event's oldest sample, sent first.)
+			if(state==POSTACQ && samplecount_next==nsmp2) Acquiring <= 0;
+		end
 	end
 end
 

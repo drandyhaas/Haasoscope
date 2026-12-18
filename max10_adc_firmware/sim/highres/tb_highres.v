@@ -41,7 +41,7 @@ end
 
 // Registers with no initial value power up as 0 in the FPGA; in the simulation they would stay X
 initial begin
-	dut.startAcquisition=0; dut.startAcquisition1=0; dut.startAcquisition2=0; dut.Acquiring=0; dut.PreOrPostAcquiring=0;
+	dut.startAcquisition=0; dut.startAcquisition1=0; dut.startAcquisition2=0; dut.Acquiring=0;
 	dut.wraddress=0; dut.downsamplecounter=0; dut.highrescounter=0; dut.highres1=0; dut.highres2=0; dut.highres3=0;
 	dut.highres4=0; dut.dout1=0; dut.dout2=0; dut.dout3=0; dut.dout4=0; dut.downsample2=0; dut.nsmp2=0; dut.triggertype2=0;
 end

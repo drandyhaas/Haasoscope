@@ -2,10 +2,12 @@
 // flashupdate.v and models of the flash IPs) and a model of the hat's FT232H in its 245 FIFO modes, asynchronous (slow
 // USB2: the PC's serial port driver) and synchronous (fast USB2, with its 60 MHz clock), checked against the
 // datasheet's timings (docs/USB2 FT232H.pdf, tables 4.1 and 4.2, and SIWU# low for 250 ns with no byte written meanwhile, 4.12). The host's commands go to the hat as they would to the
-// serial port, and the replies must come back from the hat (and those to serial commands from serial).
+// serial port, and the replies must come back from the hat (and those to serial commands from serial). The bytes the
+// board passes on down the chain go through processor_slave and the 1.5 Mbaud transmitter, as on the board, and are
+// decoded: a burst of commands into the hat must reach the next board whole (firmware 38).
 `timescale 1ns/1ps
 module tb;
-	localparam VERSION = 37; // (147's answer)
+	localparam VERSION = 38; // (147's answer)
 	reg clk=0; always #10 clk=~clk;
 	integer errors=0;
 	task check(input [8*100-1:0] what, input integer cond); begin
@@ -121,8 +123,38 @@ module tb;
 		.usb_clk60(clk60), .usb_dataio(d), .usb_txe_busy(txe_n), .usb_wr(usb_wr), .usb_siwu(usb_siwu), .usb_rd(usb_rd),
 		.usb_oe(usb_oe), .usb_rxf(rxf_n), .displayin(5'b10101));
 
+	// ---- the next board: what this one passes on (processor_slave's FIFO, the transmitter, and a receiver)
+	wire fwd_start, fwd_busy, fwd_txd, fwd_ready; wire [7:0] fwd_data, fwd_rd, fwd_rx;
+	// (newcomdata and comdata as the board's registers hold them at the next rising edge: the processor sets them with
+	// blocking assignments, so another block reading them at that edge would see this clock's value or the last)
+	reg ncd_r=0; reg [7:0] com_r=0; always @(negedge clk) begin ncd_r <= newcomdata; com_r <= comdata; end
+	processor_slave fwd(.clk(clk), .rxReady(1'b0), .rxData(8'd0), .txBusy(fwd_busy), .txStart(fwd_start), .txData(fwd_data),
+		.readdata(fwd_rd), .newgotdata(ncd_r), .gotdata(com_r));
+	async_transmitter #(.ClkFrequency(50000000), .Baud(1500000)) fwdtx(.clk(clk), .TxD_start(fwd_start), .TxD_data(fwd_data),
+		.TxD(fwd_txd), .TxD_busy(fwd_busy));
+	async_receiver #(.ClkFrequency(50000000), .Baud(1500000)) fwdrx(.clk(clk), .RxD(fwd_txd), .RxD_data_ready(fwd_ready), .RxD_data(fwd_rx));
+	reg [7:0] fwq [0:4095]; integer nfw=0;
+	always @(posedge clk) if (fwd_ready) begin fwq[nfw]=fwd_rx; nfw=nfw+1; end
+
 	integer base, sbase, i, s0, n;
 	task hatcmd(input [7:0] b); pcsend(b); endtask
+	// 30 settings (127 v: 60 bytes) into the hat at once: the next board must get every byte, in order. A board that isn't
+	// the last takes them only as fast as it passes them on (369 clocks a byte); the last one takes them at once.
+	integer fb, h0, k2; time t0, ttake;
+	task burst_hat(input integer last); begin
+		if (last) sendbyte(20); // (ID 0 is the last board)
+		fb=nfw; h0=rxh; t0=$time;
+		for (k2=0; k2<30; k2=k2+1) begin hatcmd(127); hatcmd(170+k2); end
+		while (rxh<h0+60 && $time-t0<2_000_000) @(posedge clk);
+		ttake=$time-t0;
+		repeat (60*380+3000) @(posedge clk);
+		n=0; for (k2=0; k2<30; k2=k2+1) if (fwq[fb+2*k2]==127 && fwq[fb+2*k2+1]==170+k2) n=n+1;
+		if (last) check("the last board: a burst of 30 commands to the hat taken at once", ttake<40000);
+		else check("not the last: 30 commands to the hat, taken as passed on; the next board gets all 60 bytes", nfw==fb+60 && n==30 && ttake>50*7300);
+		if (!(nfw==fb+60 && n==30)) $display("   passed on %0d bytes of 60, %0d settings in order; taken in %0d us", nfw-fb, n, ttake/1000);
+		else $display("   taken in %0d us", ttake/1000);
+		if (last) sendbyte(21); // (not the last again)
+	end endtask
 	task version_hat; begin
 		base=ntx; sbase=nsrx; s0=nsiwu; hatcmd(147); waithat(base+1, 20000);
 		check("147 to the hat: the version back from the hat, nothing over serial", ntx==base+1 && txq[base]==VERSION && nsrx==sbase);
@@ -173,6 +205,8 @@ module tb;
 		version_serial;
 		settings_hat;
 		backtoback_hat;
+		burst_hat(0);
+		burst_hat(1);
 		base=ntx; hatcmd(161); hatcmd(3); hatcmd(252); waithat(base+1, 300000);
 		check("161 to the hat: erase sector 3 replies 1", ntx==base+1 && txq[base]==1);
 		flash_hat(17'd8192, 32'h12345678);
@@ -193,6 +227,8 @@ module tb;
 		version_serial;
 		settings_hat;
 		backtoback_hat;
+		burst_hat(0);
+		burst_hat(1);
 		flash_hat(17'd8300, 32'h0badcafe);
 		txstall=1;
 		backtoback_hat;

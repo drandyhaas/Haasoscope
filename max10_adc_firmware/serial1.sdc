@@ -103,9 +103,9 @@ set_input_delay -clock { clk_50 } 1 [get_ports i2c_*]
 #   at the FT232H's pin after the chip's own clock, at which it samples (the FPGA's outputs take about 0.6 ns longer
 #   into 10 pF): an estimate, as the datasheet gives no load. Their own loads are in serial1.qsf (10 pF).
 # They were 1 ns placeholders, so the fitter didn't work for them, and then the datasheet's numbers with no load and no
-# board delays (the outputs missed setup by up to 0.28 ns at the slow 85 C corner). As it is modelled now (v37), RD#
-# misses setup by 1.96 ns at the slow 85 C corner and 1.16 ns at slow 0 C, the data pins by up to 1.98 and 1.19 ns,
-# WR# and SIWU# by up to 0.73 ns at 85 C (they pass at 0 C), and OE# passes (see its multicycle): issue 87. The board's
+# board delays (the outputs missed setup by up to 0.28 ns at the slow 85 C corner). As it is modelled now (v38), RD#
+# misses setup by 1.97 ns at the slow 85 C corner and 1.17 ns at slow 0 C, the data pins by up to 1.94 and 1.14 ns,
+# WR# and SIWU# by up to 0.67 ns at 85 C (they pass at 0 C), and OE# passes (see its multicycle): issue 87. The board's
 # registers are placed next to their pins (serial1.qsf), but their clock comes from pin 134, which can't drive a
 # global clock, through about 3 ns of routing across the chip, and the pins are shared with the OLED (a mux).
 # Registering them in the I/O cells would help, but slow mode uses the same pins from clk_50, and the hat's clock only

@@ -6,6 +6,6 @@
 cd "$(dirname "$0")"
 F=../..
 B=${IVERILOG:+$IVERILOG/}
-${B}iverilog -g2012 -o tb.vvp -s tb tb_hat.v ../flashupdate/flash_models.v $F/serialprocessor.v $F/flashupdate.v $F/screenwriter.v $F/oledball.v 2>&1 | grep -iv "warning\|declared here\|implicit" | head -20
+${B}iverilog -g2012 -o tb.vvp -s tb tb_hat.v ../flashupdate/flash_models.v $F/serialprocessor.v $F/serialprocessor_slave.v $F/async.v $F/flashupdate.v $F/screenwriter.v $F/oledball.v 2>&1 | grep -iv "warning\|declared here\|implicit" | head -20
 ${B}vvp -n tb.vvp | grep -v "^VCD"
 rm -f tb.vvp
