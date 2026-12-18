@@ -1,23 +1,24 @@
-# Haasoscope v24–v35 improvements
+# Haasoscope v24–v36 improvements
 
-In three days (December 15–17, 2026) the board's firmware went from v24 to v35, with the Python software alongside. A board with a USB2 hat now needs no serial cable and updates its own firmware, with the factory image kept as a fallback. Events read over serial are checksummed and the board's settings read back, so a lost or garbled byte no longer reaches the display or goes unnoticed.
+In four days (December 15–18, 2026) the board's firmware went from v24 to v36, with the Python software alongside. A board with a USB2 hat now needs no serial cable and updates its own firmware, with the factory image kept as a fallback. Events read over serial are checksummed and the board's settings read back, so a lost or garbled byte no longer reaches the display or goes unnoticed.
 
 | Key figure | |
 |---|---|
 | **~1,000 events/s** | in fast USB2, now chosen automatically (slow USB2: about 77/s) |
 | **0** corrupted events shown over serial | the serial chip corrupts 1–3%, now caught and re-read |
 | **5 s** | to update a board's firmware over its hat (18 s over serial) |
-| **23 million** command bytes | through the hat in a 2-minute stress test, without an error |
+| **121 million** command bytes | through the hat in a 12-minute stress test, with 7.5 million answers, without an error (v36) |
 | **1,282** logic elements freed | by the new mini-screen logic, spent on updates and the hat link |
 
 ## Still open
 
-- **Issue 87:** in fast USB2 the hat's data pins and RD# miss the FT232H's setup time at the slow 85 °C corner (by up to about 0.8 ns with a realistic pin load). The board is clean at room temperature; RD# can't be fixed in firmware on this board. Next board revision: route the hat's clock to pin 90, a clock pin.
+- **Issue 87:** in fast USB2 the hat's data pins and RD# miss the FT232H's setup time in timing analysis: RD# by 1.94 ns at the slow 85 °C corner and 1.14 ns at slow 0 °C, now that the model includes the board's traces, the hat clock's delay and the pins' loads (v36). The hat's reads and writes run clean on the bench; RD# can't be fixed in firmware on this board. Next board revision: route the hat's clock to pin 90, a clock pin, with a short trace.
 - **Issue 90:** several boards, each with its own hat, are so far tested only against a simulated chain.
 - **Issue 89:** the mini-screen checks on a board.
-- A real power cycle into an updated firmware image hasn't been tried yet. The FPGA is 93% full (7,518 logic elements).
+- A real power cycle into an updated firmware image hasn't been tried yet. The FPGA is 94% full (7,551 logic elements).
+- The workarounds for v8 boards are checked only against a fake board: there's no v8 board on the bench.
 
-## Twelve firmware versions
+## Thirteen firmware versions
 
 | Version | Headline |
 |---|---|
@@ -33,6 +34,7 @@ In three days (December 15–17, 2026) the board's firmware went from v24 to v35
 | v33 | Pong, fast USB2 by default |
 | v34 | Firmware updates over serial |
 | v35 | Commands over the hat |
+| v36 | Hat flushes (SIWU#) to the datasheet |
 
 ## The USB2 hat runs the board on its own
 
@@ -46,6 +48,7 @@ Fast USB2 by default, and since v35 no serial cable at all.
 | USB2 write timeout and fallback to serial | v24 | A non-hat FT232H, taken for a hat, hung the board until a power cycle; now it falls back in about 0.9 s |
 | Safer fast USB2 handover between clock domains | v33 | A missing hat clock can't hang readout |
 | Hat stress test (`software/tests/hat_stress.py`) | tests | Fast USB2: 23.0 million command bytes, 1.43 million settings answers and 118,969 test-pattern events (244 MB) in 5 minutes, **no errors**; slow USB2 also clean |
+| SIWU# (the hat's flush to the PC) held 250 ns, and never during a write | v36 | In 12 minutes of commands on a warm board, v35 lost one byte from 4 of 7.86 million answers (SIWU# was low 50 ns, and could overlap the next answer's first byte); v36, in the same test: **0 of 7.52 million**, and 714,196 events (1.46 GB) clean |
 
 ## Events and commands arrive intact
 
@@ -97,6 +100,7 @@ Space freed by the mini-screen paid for updates and the hat link.
 | ADC data captured in the I/O cells | v31 | The ADC sampling point no longer moves between builds |
 | ADC data timing set to the middle of the window | software | From 1–1.5 ns of margin on one side to no bad samples within ±1.5 ns |
 | Hat timing constraints from the datasheet | v33 | Were 1 ns placeholders, with outputs missing by 3.2 ns; now short by 0.28 ns, at the slow 85 °C corner only (issue 87) |
+| Hat timing modelled with the board's traces, the hat clock's delay and the pins' loads | v36 | The analysis shows the real margins (RD# short by 1.94 ns at slow 85 °C, issue 87); OE#, timed over its two clocks, passes with 15.5 ns to spare |
 | Scoped timing constraints; clock-crossing fixes | v30 | Paths left untimed by mistake are now checked |
 | Build for the production chip (10M08SAE144C8G) | v34 | Same image and timing as the engineering-sample build; closes issue 92 |
 
@@ -111,6 +115,24 @@ Software fixes to the measurements themselves.
 | Recorded sample periods and times | software | Were wrong when zoomed, oversampled or resampled, and HDF5 times changed units with the zoom; now right for each channel, always in ns |
 | Calibrations with several boards | software | Each file was applied to another board's channels; existing files now work in any chain |
 
+## Older boards work with this software
+
+v8 boards (firmware 5) and v9 boards with their first firmware can't be updated over USB, so the software works around what their firmware lacks. These are checked only against a fake board in `host_check.py`.
+
+| Change | Firmware | Gain |
+|---|---|---|
+| Trigger time sent with its flag at the right bit | <18 | The flag was dropped, so the time over threshold counted ADC clocks instead of samples (wrong by 2^downsample) |
+| Lock-in sums divided by the samples they cover | <27 | Amplitudes were half what they should be |
+| No more samples than the board records (4096) | <18 | With `-r13` every event came up short |
+| Commands the board doesn't have aren't sent | <18–21 | The GUI showed modes the board ignored, and an external-trigger delay's argument would have been taken as a command |
+| ADCs left at their default data timing | <31 | The new timing was measured only with v31+'s I/O-register capture |
+| Each serial event read twice, used when two copies agree | <25 | No checksum before v25: garbled events (1–3% over the serial chip) are now dropped instead of shown |
+| Channel 0's stale first sample replaced | <26 | It held the previous event's value |
+| Commands held while a board may wait for a trigger | <32 | A setting changed in Normal mode with no trigger was dropped |
+| I2C writes sent twice; gain port read back | <27 | A write that met an LED update was lost, leaving a relay unswitched |
+| Modes noted, and turned back after a crash | <20 | Their 147 doesn't reset the modes: after a crash, toggles went the wrong way until a power cycle |
+| A busy board asked again at startup | all | A board still waiting for a trigger, or stuck writing to its hat, made startup quit |
+
 ## The GUI holds up, and every part has a check
 
 Fixes, cleanup and 12 test scripts.
@@ -124,4 +146,4 @@ Fixes, cleanup and 12 test scripts.
 
 ---
 
-Commits 10703c3 to bacbe4e on master. Measurements are from one board on the bench at room temperature.
+Commits from 10703c3 on master, through v36 and the older-board workarounds. Measurements are from one board on the bench at room temperature.
