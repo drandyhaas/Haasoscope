@@ -13,7 +13,7 @@ In four days (December 15–18, 2026) the board's firmware went from v24 to v37,
 ## Still open
 
 - **Issue 87:** in fast USB2 the hat's data pins and RD# miss the FT232H's setup time in timing analysis: RD# by 1.96 ns at the slow 85 °C corner and 1.16 ns at slow 0 °C, now that the model includes the board's traces, the hat clock's delay and the pins' loads (v37). The hat's reads and writes run clean on the bench; RD# can't be fixed in firmware on this board. Next board revision: route the hat's clock to pin 90, a clock pin, with a short trace.
-- **Issue 90:** two chained boards, each with its own hat, pass the hat checks, a lost clock and firmware updates through the chain; still to do are the startup check and the serial-cable tests with several boards, and the timing of triggers between boards.
+- **Issue 90:** two chained boards, each with its own hat, pass every test script that takes `--boards=N`, a lost clock, firmware updates through the chain (over the hats and over serial), and the triggers between boards (about 12 ns a hop). Left: board 0 passes on the bytes it takes from its hat through an 8-byte FIFO, so the software paces them (below); a firmware fix would let it take them at full speed.
 - **Issue 89:** the mini-screen checks on a board.
 - The FPGA is 94% full (7,545 logic elements).
 - The workarounds for v8 boards are checked only against a fake board: there's no v8 board on the bench.
@@ -89,7 +89,7 @@ No JTAG cable, and a factory image to fall back on.
 |---|---|---|
 | Two images in the flash, updates over serial | v34 | The factory image stays as a fallback if an update fails; `update_firmware.py` and File > Update firmware in the GUI |
 | Updates over the hat | v35 | **5 s per board**, against 18 s over serial |
-| Updates through a chain | v35 | Two chained boards, each with its hat, updated in 19 s, sent back to their factory images (`--factory`) and updated again; a power cycle loads the updated image |
+| Updates through a chain | v35 | Two chained boards, each with its hat, updated in 18 s (37 s over serial), sent back to their factory images (`--factory`) and updated again; a power cycle loads the updated image |
 
 ## Smaller logic, steadier timing
 
@@ -116,6 +116,7 @@ Software fixes to the measurements themselves.
 | Oversampling fixes | software | Clipped samples flipped to the opposite rail (322 in a test), a ±20 signal came out as ±50, and a channel's trigger was mixed up; all fixed |
 | Recorded sample periods and times | software | Were wrong when zoomed, oversampled or resampled, and HDF5 times changed units with the zoom; now right for each channel, always in ns |
 | Calibrations with several boards | software | Each file was applied to another board's channels; existing files now work in any chain |
+| Commands through a chain, paced | software | Board 0 passes each byte on at 1.5 Mbaud through an 8-byte FIFO, but takes bytes from its hat at once: a burst of 8 commands or more lost most of them on the way to board 1, which then misread the rest. The library now writes at most 7 bytes in any 1 ms to the hat of a board that isn't the last (the most it wrote at once was 7). A 64-command burst now reaches every board; events are as fast as before |
 | Averaging's first sample | v37, software | With averaging on, an event triggered at once could start with a partial sum: a quarter of the signal at downsample 2, in 120 of 800 events on two boards with a noisy input; now 0 of 800. For older firmware, including v8 boards', the software shows sample 1's value there |
 
 ## Older boards work with this software
@@ -138,14 +139,14 @@ v8 boards (firmware 5) and v9 boards with their first firmware can't be updated 
 
 ## The GUI holds up, and every part has a check
 
-Fixes, cleanup and 12 test scripts.
+Fixes, cleanup and 14 test scripts.
 
 | Change | Version | Gain |
 |---|---|---|
 | GUI fixes | software | Persist no longer stops acquisition; the info panel runs; the USB2 box works with normal trigger; the controls show the real settings; no crashes from bad calibration files or missing decode support; unattended runs return exit codes |
 | Trigger board support removed | v33 | The trigger output is kept; the GUI and library are simpler |
 | Cleanup | software | Dead firmware and Python 2 files removed (the build is byte-identical); new `board_info.py`; install notes updated |
-| Test scripts in `software/tests` | tests | 13 of them: firmware, readout, lock-in, GUI, oversampling, host, clock, ADC timing, init, USB2, hat (one board or a chain), hat stress and a lost clock, each printing OK or FAIL; plus simulations of the firmware updater, the hat link and the averaging |
+| Test scripts in `software/tests` | tests | 14 of them: firmware, readout, lock-in, GUI, oversampling, host, clock, ADC timing, init, USB2, hat, hat stress, a lost clock and the triggers between boards, each printing OK or FAIL, and most of them on one board or a chain (`--boards=N`); plus simulations of the firmware updater, the hat link and the averaging |
 
 ---
 
