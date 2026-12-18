@@ -1,6 +1,6 @@
 """Check of the GUI (HaasoscopeQt.py) on a lone board, run offscreen, clicking through it like a user.
 
-usage: python gui_check.py PORT
+usage: python gui_check.py PORT [--boards=N] [--realupdate]
 
 - It starts with a busy USB2 port (the board's own serial port, already open by then: so no FT232H is opened), and a
   -script that changes settings in the library (auto rearm on, time over threshold 50).
@@ -15,12 +15,16 @@ usage: python gui_check.py PORT
   the timers off the serial port while it runs, shows the progress, and then the outcome (done, or the error), and
   leaves the run button off (the boards need init again). With firmware before 34 it only says what's needed.
 - The once-a-second info panel updates; after a (simulated) serial error the GUI quits with exit code 1.
-Only serial readout: USB2 ports are not opened.
+Only serial readout: USB2 ports are not opened. With --boards=N, a chain of N boards on the first board's serial port
+(the GUI's -bN). With --realupdate, File > Update firmware really writes max10_adc_firmware/output_files'
+serial1_cfm1_auto.rpd to every board (about 20 s a board), and each board must then run its firmware.
 """
 import os, sys, time, runpy, tempfile, shutil
 import numpy as np, h5py
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
-port = sys.argv[1]
+args = [a for a in sys.argv[1:] if not a.startswith('--')]
+opts = dict((a[2:].split('=', 1) + ['1'])[:2] for a in sys.argv[1:] if a.startswith('--'))
+port = args[0]; nb = int(opts.get('boards', 1)); realupdate = 'realupdate' in opts
 sw = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, sw); os.chdir(sw)
 import libs.HaasoscopeLibQt as L
@@ -143,9 +147,20 @@ def exec_(app):
         def fake(rpd, progress):
             calls.append((rpd, d.paused, win._busy, all(progress('Board 0: Writing', i, 4) for i in range(5))))
             return {0: 99}
-        d.updatefirmware = fake
+        if not realupdate: d.updatefirmware = fake
+        before = d.minfirmwareversion
         ui.actionUpdate_firmware.trigger()
-        if d.minfirmwareversion < 34:
+        if realupdate and before >= 34:
+            done = [t for k, t in seen if k == 'i' and 'now runs firmware' in t]
+            want = [f'board {b} now runs firmware {before}' for b in range(nb)]
+            check(len(done) == 1 and all(w in done[0] for w in want) and not ui.runButton.isEnabled() and not win._busy,
+                  f'a real update of {nb} board{"s" if nb > 1 else ""}: {done[0].splitlines()[0] if done else [k for k, t in seen]}')
+            seen.clear()
+            def failing(rpd, progress): progress('Board 0: erasing', 0, 1); raise fu.UpdateError('board 0: a test failure')
+            d.updatefirmware = failing
+            ui.actionUpdate_firmware.trigger()
+            check(any(k == 'w' and 'a test failure' in t for k, t in seen) and not win._busy, f'a failed update: the error shown {seen[-1:]}')
+        elif d.minfirmwareversion < 34:
             check(not calls and any(k == 'i' and 'firmware 34' in t for k, t in seen), f'firmware {d.minfirmwareversion}: only says what is needed: {seen}')
         else:
             check(len(calls) == 1 and calls[0][1:] == (True, True, True) and any(k == 'q' for k, t in seen)
@@ -167,7 +182,8 @@ def exec_(app):
     def error():
         el = time.time() - st['t0']
         print('running:')
-        check(st['panel'] >= el - 2 and win.timer.isActive(),
+        if realupdate: print('  (skipped after a real update: the boards rebooted and need init again, as the GUI says)')
+        else: check(st['panel'] >= el - 2 and win.timer.isActive(),
               f'info panel updated {st["panel"]} times in {el:.1f} s; {win.nevents - st["n0"]} events; acquiring {win.timer.isActive()}')
         def fail(): raise SerialException('simulated serial failure')
         d.getchannels = fail
@@ -176,7 +192,7 @@ def exec_(app):
     return orig_exec()
 QtWidgets.QApplication.exec_ = exec_
 
-sys.argv = ['HaasoscopeQt.py', '-p' + port, '-script' + script] # (-script also makes it quit with code 1 on an error)
+sys.argv = ['HaasoscopeQt.py', '-p' + port, '-script' + script] + (['-b%d' % nb] if nb > 1 else []) # (-script also makes it quit with code 1 on an error)
 code = None
 try: runpy.run_path(os.path.join(sw, 'HaasoscopeQt.py'), run_name='__main__')
 except SystemExit as e: code = e.code

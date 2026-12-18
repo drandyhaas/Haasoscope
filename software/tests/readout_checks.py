@@ -1,6 +1,6 @@
 """Checks of event readout over serial through the library (HaasoscopeLibQt), on a lone board with firmware 25+.
 
-usage: python readout_checks.py PORT [nevents]
+usage: python readout_checks.py PORT [nevents] [--boards=N]
 
 1. integrity: prime once, then read the same event nevents times. First raw (153, no retries), sorting every copy into
    good / short / full length with a bad checksum / full length with a good checksum but different bytes (an error the
@@ -8,15 +8,19 @@ usage: python readout_checks.py PORT [nevents]
    the reference. Both without and with the logic analyzer.
 2. speed: acquisition like the GUI's, re-requesting the same event (readout only) and priming each event.
 3. normal triggering with no trigger: each request times out once, with no re-requests.
-Only serial readout: USB2 ports are not opened.
+Only serial readout: USB2 ports are not opened. With --boards=N, a chain of N boards on the first board's serial port:
+each board's events (the others' come through the boards before them) in every check.
 """
 import os, sys, time, io, contextlib
 sw = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, sw); os.chdir(sw)
 import libs.HaasoscopeLibQt as H
 
-port = sys.argv[1]
-nev = int(sys.argv[2]) if len(sys.argv) > 2 else 300
+args = [a for a in sys.argv[1:] if not a.startswith('--')]
+opts = dict((a[2:].split('=', 1) + ['1'])[:2] for a in sys.argv[1:] if a.startswith('--'))
+port = args[0]
+nev = int(args[1]) if len(args) > 1 else 300
+nb = H.num_board = int(opts.get('boards', 1))
 nfail = 0
 def check(ok, text):
     global nfail
@@ -35,18 +39,18 @@ if d.minfirmwareversion < 25: print('needs firmware 25+ (checksummed readout)');
 ser = d.ser
 print(f'firmware {d.minfirmwareversion}, {d.num_bytes} bytes/event, baud {d.brate}')
 
-def integrity(label):
-    print(f'integrity, {label}:')
+def integrity(label, b=0):
+    print(f'integrity, {label}' + (f', board {b}:' if nb > 1 else ':'))
     n = d.num_bytes + (d.num_bytes // 4 if d.dologicanalyzer else 0)
     quiet(d.drain_serial)
     ser.write(bytes([100])); time.sleep(0.35) # prime once; the rolling trigger fires within 0.2 s
-    ser.write(bytes([153, 0])); ev, lg = d.read_serial_checked(0)
+    ser.write(bytes([153, b])); ev, lg = d.read_serial_checked(b)
     if not ev: check(False, 'no good reference copy'); return
     ref = ev + lg
     good = short = badsum = undetected = 0
     t0 = time.perf_counter()
     for i in range(nev):
-        ser.write(bytes([153, 0])); r = d.read_serial_exact(n + 2, d.serialidle)
+        ser.write(bytes([153, b])); r = d.read_serial_exact(n + 2, d.serialidle)
         if len(r) != n + 2: short += 1; quiet(d.drain_serial, d.serialidle); continue
         if sum(r[:n]) & 0xffff != r[n] | r[n + 1] << 8: badsum += 1; quiet(d.drain_serial, d.serialidle)
         elif r[:n] != ref: undetected += 1
@@ -57,7 +61,7 @@ def integrity(label):
     d.nretries = 0; wrong = failed = 0
     t0 = time.perf_counter()
     for i in range(nev):
-        ser.write(bytes([153, 0])); ev, lg = d.read_serial_checked(0)
+        ser.write(bytes([153, b])); ev, lg = d.read_serial_checked(b)
         if not ev: failed += 1; quiet(d.drain_serial); continue
         if ev + lg != ref: wrong += 1
     dt = time.perf_counter() - t0
@@ -71,14 +75,16 @@ def acquire(label, nloop, prime):
     for i in range(nloop):
         d.timedout = False
         if prime: ser.write(bytes([100])) # prime (autorearm off), as getchannels() does
-        d.getdata(0)
-        bad += d.timedout
+        for b in range(nb):
+            d.timedout = False; d.getdata(b); bad += d.timedout
     dt = time.perf_counter() - t0
-    check(bad == 0, f'{label}: {nloop} events, {nloop / dt:.1f}/s, timed out {bad}, re-requests {d.nretries}, '
+    check(bad == 0, f'{label}: {nloop} events{" from each board" if nb > 1 else ""}, {nloop / dt:.1f}/s, timed out {bad}, re-requests {d.nretries}, '
                     f'serial delay now {d.serialdelaytimerwait}')
 
-integrity('event only')
-quiet(d.togglelogicanalyzer); integrity('with the logic analyzer'); quiet(d.togglelogicanalyzer)
+for b in range(nb): integrity('event only', b)
+quiet(d.togglelogicanalyzer)
+for b in range(nb): integrity('with the logic analyzer', b)
+quiet(d.togglelogicanalyzer)
 print('speed:')
 acquire('the same event again (readout only)', 3 * nev, prime=False)
 acquire('a new event each time, like the GUI', 30, prime=True)
@@ -87,8 +93,9 @@ quiet(d.settriggerthresh, 15) # (to 240 raw, out of the channels' reach: a basel
 quiet(d.tellrolltrig, False); time.sleep(0.05)
 d.nretries = 0; outs = []; t0 = time.perf_counter()
 for i in range(3):
-    d.timedout = False; ser.write(bytes([100])); d.getdata(0); outs.append(d.timedout)
-check(all(outs) and d.nretries == 0, f'3 requests: timed out {outs}, re-requests {d.nretries}, {time.perf_counter() - t0:.2f} s')
+    ser.write(bytes([100]))
+    for b in range(nb): d.timedout = False; d.getdata(b); outs.append(d.timedout)
+check(all(outs) and d.nretries == 0, f'3 requests{" to each board" if nb > 1 else ""}: timed out {outs}, re-requests {d.nretries}, {time.perf_counter() - t0:.2f} s')
 time.sleep(2.1) # the board waits up to 2 s for a trigger, ignoring commands
 quiet(d.tellrolltrig, True); time.sleep(0.05); quiet(d.drain_serial)
 quiet(d.settriggerthresh, 127) # (back to the default, 128 raw)
