@@ -11,6 +11,12 @@ that board's hat, an event request (10-19, 51 n, 153 n) through board n's, an i2
 board it names. (A command from a board's own hat is for that board, whatever was selected before.) hatorder finds
 which hat is on which board.
 
+A board passes each byte it takes on to the next board, through an 8-byte FIFO at 1.5 Mbaud (7.3 us a byte). From
+its serial port bytes come no faster than that, but from its hat they come at once: so, to a board that isn't the
+last, more than 8 bytes in one burst lost bytes on the way down the chain, and the next board parsed what was left
+(firmware 35-37). HatLink keeps to at most 7 bytes in any 1 ms there (PACE), never splitting a command, but for the
+flash updater's 162 frames (on the boards not selected, their bytes and fragments do nothing).
+
 The hats can be in either mode: their serial ports (asynchronous FIFO, "slow USB2"), opened with pyserial, or the
 synchronous FIFO ("fast USB2"), opened with ftd2xx or pyftdi. The firmware sees which from the hat's clock. Change a
 hat's mode only once the board has taken the bytes sent to it (sync() does a round trip).
@@ -84,6 +90,7 @@ def wrap(h):
 
 class HatLink:
     paced = True # the board reads its hat only when it is ready for a byte: no padding is needed (see firmwareupdate)
+    PACE = (7, 1e-3) # at most 7 bytes in any 1 ms to the hat of a board that isn't the last (see above)
 
     def __init__(self, hats, owned=False, timeout=0.25):
         # hats: each board's hat (a pyserial port, or an ftd2xx or pyftdi device), board 0's first. owned: close()
@@ -96,6 +103,8 @@ class HatLink:
         self.pend = bytearray(); self.need = 0 # a command waiting for its argument bytes
         self.cur = 0; self.run = bytearray() # bytes for the hat of board cur, not sent yet
         self.chainbytes = 0 # bytes sent to board 0's hat for the chain since the last to another hat
+        self.pace = True # (see PACE)
+        self.sent = [[] for h in self.hats] # each hat's paced writes in the last PACE[1] s: (time, bytes)
 
     @property
     def port(self): return "the USB2 hat" + ("s" if len(self.hats) > 1 else "")
@@ -113,13 +122,19 @@ class HatLink:
         if c not in COMMANDS: return self.selected, False # (does nothing: e.g. the firmware updater's padding)
         return 0, False
 
+    def _window(self, board): # the bytes written to this board's hat in the last PACE[1] s (and the oldest's time)
+        now = time.perf_counter(); w = self.sent[board]
+        while w and now - w[0][0] > self.PACE[1]: w.pop(0)
+        return sum(k for t, k in w), (w[0][0] if w else now)
+
     def _send(self):
         if self.run:
             self.hats[self.cur].write(bytes(self.run))
+            if self.pace and self.cur < len(self.hats) - 1: self.sent[self.cur].append((time.perf_counter(), len(self.run)))
             if self.cur == 0: self.chainbytes += len(self.run)
             self.run = bytearray()
 
-    def _emit(self, board, b):
+    def _emit(self, board, b, paced=False):
         if board != self.cur:
             self._send()
             if board != 0 and self.chainbytes:
@@ -128,6 +143,12 @@ class HatLink:
                 time.sleep((self.chainbytes + board) * 8e-6 + 2e-4)
             if board != 0: self.chainbytes = 0
             self.cur = board
+        if paced and self.pace and board < len(self.hats) - 1 and self._window(board)[0] + len(self.run) + len(b) > self.PACE[0]:
+            self._send() # (what is waiting, then wait for room for this command: it isn't split)
+            while True:
+                k, t0 = self._window(board)
+                if k + len(b) <= self.PACE[0]: break
+                time.sleep(max(self.PACE[1] - (time.perf_counter() - t0), 0) + 1e-5)
         self.run += b
 
     def write(self, data):
@@ -142,7 +163,7 @@ class HatLink:
             if self.need == 0:
                 board, answers = self._route(self.pend[0], self.pend[1:])
                 if answers: self.readfrom = board
-                self._emit(board, self.pend)
+                self._emit(board, self.pend, self.pend[0] in COMMANDS and self.pend[0] != 162)
         self._send()
         return len(data)
 

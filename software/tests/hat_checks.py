@@ -11,7 +11,9 @@ with the ADCs' test pattern (a ramp, with averaging off: every step that isn't t
 without downsampling and the logic analyzer, and normal data, with the events per second. Fast then slow also checks
 that the hat goes back to its EEPROM's mode when fast USB2 ends. The ADCs are turned off at the end (the cleanup).
 With --boards=N, N chained boards, each with its hat: every board's answers (through its own hat), and every event
-read from every board, each board's samples checked; their unique IDs must differ.
+read from every board, each board's samples checked; their unique IDs must differ. And a burst of 64 commands (128
+bytes) in one write: every board must act on the last (board 0 passes them on through an 8-byte FIFO, at 1.5 Mbaud:
+with firmware 35-37 the library paces the bytes to its hat, else the later boards lose most of them).
 """
 import os, sys, time, io, contextlib
 import numpy as np
@@ -89,7 +91,14 @@ def section(fast, ser):
             r = answer(d, [119], 32, b)
             temps = [(r[2*i] | (r[2*i + 1] << 8)) for i in range(len(r) // 2)]
             check(len(r) == 32 and all(0 < t < 4096 for t in temps), f'{on}119: 16 samples of the temperature sensor, codes {min(temps, default=0)}-{max(temps, default=0)}')
-        if nb > 1: check(len(set(ids)) == nb, f'the {nb} boards have different unique IDs')
+        if nb > 1:
+            check(len(set(ids)) == nb, f'the {nb} boards have different unique IDs')
+            base = answer(d, [157], 26, 0)[1]
+            for x in (201, 202):
+                t0 = time.perf_counter(); d.ser.write(bytes(sum(([127, 170 + k % 20] for k in range(63)), []) + [127, x])); dt = time.perf_counter() - t0
+                got = [answer(d, [157], 26, b)[1:2] for b in range(nb)]
+                check(all(g == bytes([x]) for g in got), f'a burst of 64 commands (128 bytes, written in {1000 * dt:.0f} ms): each board\'s threshold {[g[0] if g else None for g in got]}, {x} sent last')
+            d.ser.write(bytes([127, base]))
         d.ser.write(bytes([53, nb - 1])) # (the last board selected again, as the library leaves it)
         quiet(d.tellsamplesmax10adc)
         d.ser.write(bytes([131, 6, 0x50])); time.sleep(0.02) # the test pattern

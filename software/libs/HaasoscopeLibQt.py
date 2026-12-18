@@ -2552,6 +2552,13 @@ class Haasoscope():
     
     #cleanup
     def cleanup(self):
+        if not hasattr(self,'ser'): # (setup failed before there was a link to the boards: just close the USB2 hats opened)
+            for p in getattr(self,'usbser',[]):
+                try:
+                    if getattr(self,'usbsern',None): hatnormalmode(p)
+                    p.close()
+                except Exception: pass
+            print("bye bye!"); return
         try:
             self.setbacktoserialreadout()
             self.resetchans()

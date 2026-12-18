@@ -1,6 +1,6 @@
 """Stress test of a board's USB2 hat link (firmware 35+): the board's reads from the hat (RD#) and its writes (WR#).
 
-usage: python hat_stress.py [SERIALPORT] [--seconds=N] [--fastonly] [--seed=N] [--inject=N]
+usage: python hat_stress.py [SERIALPORT] [--seconds=N] [--fastonly] [--seed=N] [--inject=N] [--boards=N]
 
 The library is given no serial port, so it runs the board over its hat; SERIALPORT, the board's CH340 if it has its cable
 too, is held open meanwhile, and nothing may come back over it. Fast USB2 first (the hat's sync 245 FIFO at 60 MHz, the
@@ -20,7 +20,12 @@ mode whose outputs miss timing at the slow corner: see issue 87), then slow USB2
   a time, with their checksum.
 
 The ADCs are turned off at the end (the library's cleanup). --inject=N is a self-test of the commands part: each of its
-first N batches is sent with one byte left out (as if the hat had lost it), and each must be caught.
+first N batches is sent with one byte left out (as if the hat had lost it), an argument of the setting just before a
+157, and each must be caught (the 157 is then taken as that argument: an answer is missing).
+--boards=N: a chain of N boards, each with its hat (SERIALPORT, if given, is board 0's). The commands part runs for
+each board in turn (selected with 53): board 0's batches go into its hat as the library sends them (and on down the
+chain), each other board's straight into its own hat (so that its RD# is the one stressed; only it acts on them). The
+events parts read every board's events.
 """
 import os, sys, time, io, contextlib, random
 import numpy as np
@@ -36,6 +41,7 @@ serport = args[0] if args else None
 secs = float(opts.get('seconds', 60))
 seed = int(opts.get('seed', int(time.time())))
 ninject = int(opts.get('inject', 0))
+nboards = H.num_board = int(opts.get('boards', 1))
 rng = random.Random(seed)
 nfail = 0
 def check(ok, text):
@@ -81,29 +87,49 @@ def restore(base): # the commands that put the fields setting() changes back to 
     return [127, base[1], 140, base[2], 149, base[20], 125, base[12], 129, base[5], base[4], 135, base[14], base[13],
             138, base[18], base[17], 120, base[22] & 7, base[23]]
 
-def settings(d): # 157: the 24 bytes, or None if the answer is short or its sum is wrong
-    d.ser.write(bytes([157])); r = d.ser.read(26)
+class Direct: # board b's own hat, past the chain's routing (only board b acts on what it is sent there)
+    def __init__(self, d, b): self.h = d.ser.hats[b]; self.timeout = 1.0
+    def write(self, data): self.h.write(bytes(data))
+    def read(self, n):
+        out = b''; t0 = time.perf_counter()
+        while len(out) < n:
+            left = self.timeout - (time.perf_counter() - t0)
+            if left <= 0: break
+            out += self.h.read(n - len(out), left)
+        return out
+    def reset_input_buffer(self): self.h.purge()
+
+def settings(link): # 157: the 24 bytes, or None if the answer is short or its sum is wrong
+    link.write(bytes([157])); r = link.read(26)
     return bytearray(r[:24]) if len(r) == 26 and (sum(r[:24]) & 0xffff) == r[24] | (r[25] << 8) else None
 
-def commands(d, label, seconds):
+def commands(d, label, seconds, b=0):
     old = d.ser.timeout; d.ser.timeout = 1.0 # (put back at the end: the library's reads use its own)
-    try: _commands(d, label, seconds)
-    finally: d.ser.timeout = old
+    if nboards > 1: d.ser.write(bytes([53, b])); time.sleep(0.01)
+    def rechain(): # (after an error: a byte taken for a command could have changed the boards' IDs or the selection)
+        if nboards > 1: d.ser.write(bytes([0, 20 + nboards - 1, 53, b])); time.sleep(0.01)
+    try: _commands(d.ser if b == 0 else Direct(d, b), label, seconds, rechain)
+    finally:
+        d.ser.timeout = old
+        if nboards > 1: d.ser.write(bytes([53, 0])); time.sleep(0.01)
 
-def _commands(d, label, seconds):
-    base = settings(d)
+def _commands(link, label, seconds, rechain):
+    base = settings(link)
     if base is None: check(False, f'{label}: no settings answer to start from'); return
     state = bytearray(base)
-    nb = nbytes = nans = nerr = ncaught = 0; t0 = time.perf_counter()
+    nb = nbytes = nans = nerr = ncaught = ninj = 0; t0 = time.perf_counter()
     while time.perf_counter() - t0 < seconds and nerr < 10:
-        out = []; want = []
+        out = []; want = []; args = []; last = None # (args: the argument bytes of each setting just before a 157)
         for i in range(rng.randint(1, 40)):
-            if rng.random() < 0.1: out.append(157); want.append(bytes(state))
-            else: b, f = setting(); out += b; f(state)
+            if rng.random() < 0.1:
+                if last: args.append(last)
+                out.append(157); want.append(bytes(state)); last = None
+            else: b, f = setting(); last = list(range(len(out) + 1, len(out) + len(b))); out += b; f(state)
+        if last: args.append(last)
         out.append(157); want.append(bytes(state))
-        drop = nb < ninject # (the self-test: a byte left out, as if the hat had lost it)
-        if drop: del out[rng.randrange(len(out) - 1)]
-        d.ser.write(bytes(out)); r = d.ser.read(26 * len(want))
+        drop = ninj < ninject and bool(args) # (the self-test: a byte left out, as if the hat had lost it)
+        if drop: del out[rng.choice(rng.choice(args))]; ninj += 1
+        link.write(bytes(out)); r = link.read(26 * len(want))
         nb += 1; nbytes += len(out); nans += len(want)
         bad = []
         for k, w in enumerate(want):
@@ -116,16 +142,16 @@ def _commands(d, label, seconds):
             if drop: ncaught += 1
             else: nerr += 1
             print(f'    batch {nb}: {"; ".join(bad)}\n      sent {out}', flush=True)
-            time.sleep(0.05); d.ser.write(bytes([40] * 8)); time.sleep(0.05); d.ser.reset_input_buffer() # (back in step)
-            s = settings(d)
+            time.sleep(0.05); link.write(bytes([40] * 8)); time.sleep(0.05); rechain(); link.reset_input_buffer() # (back in step)
+            s = settings(link)
             if s is None: print('      and no settings answer after it', flush=True); break
             state = s
     dt = time.perf_counter() - t0
-    d.ser.write(bytes(restore(base)))
-    end = settings(d)
+    link.write(bytes(restore(base)))
+    end = settings(link)
     check(nerr == 0, f'{label}: {nb} batches in {dt:.0f} s, {nbytes} command bytes ({nbytes / dt / 1000:.1f} kB/s), '
                      f'{nans} settings answers ({26 * nans} bytes), errors {nerr}')
-    if ninject: check(ncaught == min(ninject, nb), f'self-test: {min(ninject, nb)} batches sent with a byte left out, caught {ncaught}')
+    if ninject: check(ncaught == ninj, f'self-test: {ninj} batches sent with a byte left out, caught {ncaught}')
     if nerr + ncaught == 0: check(end == base, 'and the settings put back')
 
 def badsteps(d): # bad steps of the test-pattern ramp in each channel of the event just read
@@ -136,24 +162,25 @@ def badsteps(d): # bad steps of the test-pattern ramp in each channel of the eve
         out.append(int(np.sum((s != step) & (s != step - 256))))
     return out
 
-def event(d): # one event, asked for as the GUI does
-    d.timedout = False
+def event(d): # one event from each board, asked for as the GUI does: each board's bad steps, or None if none came
     if d.dousb and d.dousbparallel: d.ser.write(bytes([100, 51, 255])) # (fast USB2: prime, then every board sends)
     else: d.ser.write(bytes([100])); time.sleep(0.01)
-    d.getdata(0)
-    return not d.timedout
+    out = []
+    for b in range(nboards): d.timedout = False; d.getdata(b); out.append(None if d.timedout else badsteps(d))
+    return out
 
 def ramps(d, label, seconds):
     n = touts = bad = badev = 0; t0 = time.perf_counter(); last = t0
     while time.perf_counter() - t0 < seconds:
         n += 1
-        if not event(d): touts += 1; continue
-        r = badsteps(d); bad += sum(r); badev += any(r)
-        if any(r) and badev <= 3: print(f'    event {n}: bad steps per channel {r}', flush=True)
+        for b, r in enumerate(event(d)):
+            if r is None: touts += 1; continue
+            bad += sum(r); badev += any(r)
+            if any(r) and badev <= 3: print(f'    event {n}{", board %d" % b if nboards > 1 else ""}: bad steps per channel {r}', flush=True)
         if time.perf_counter() - last > 30: last = time.perf_counter(); print(f'    {n} events...', flush=True)
     dt = time.perf_counter() - t0
-    nbytes = n * 4 * len(d.ydata[0])
-    check(touts == 0 and bad == 0, f'{label}: {n} events in {dt:.0f} s ({n / dt:.0f}/s, {nbytes / 1e6:.1f} MB checked), '
+    nbytes = n * nboards * 4 * len(d.ydata[0])
+    check(touts == 0 and bad == 0, f'{label}: {n} events{" from each of %d boards" % nboards if nboards > 1 else ""} in {dt:.0f} s ({n / dt:.0f}/s, {nbytes / 1e6:.1f} MB checked), '
                                    f'timed out {touts}, events with bad samples {badev} ({bad} bad steps)')
 
 def temperature(d): # the FPGA's temperature sensor (119), 16 samples' mean code (it falls as the chip warms)
@@ -186,7 +213,8 @@ def section(fast, ser):
     if d is None: return
     try:
         t1 = temperature(d)
-        commands(d, 'commands in, with settings answers', secs)
+        for b in range(nboards):
+            commands(d, 'commands in, with settings answers' + (f' (board {b}{", through its own hat" if b else ""})' if nboards > 1 else ''), secs, b)
     finally: done(d, ser)
     d = session(fast) # (a fresh start for the events: a lost command byte could have changed any setting)
     if d is None: return

@@ -394,6 +394,7 @@ check(L.ftdidescription({'': '', 'A': 'x', 'FT9OSK9J_v1.10': 'p'}, 'FT9OSK9J_V1'
 
 print('hatlink:')
 from libs import hatlink as HL
+import time
 HL.time.sleep = lambda s: None
 class FakeChain:
     # Boards with firmware 35+, chained, each with its USB2 hat. A board takes bytes from its hat or from the board
@@ -465,6 +466,27 @@ check(r == bytes([35]), '53 0, 147: board 0\'s version')
 check(len(c.serialout) == 0, f'nothing answered over a serial port ({len(c.serialout)} bytes)')
 c = FakeChain(1); link = HL.HatLink(c.hats); link.write([53, 0, 157, 40, 40]); r = link.read(26)
 check(len(r) == 26, 'one board: everything over its hat')
+class LogHat(FakeHat): # (and each write's time and bytes)
+    def __init__(self, chain, i): super().__init__(chain, i); self.log = []
+    def write(self, b): self.log.append((time.perf_counter(), bytes(b))); super().write(b)
+def commands(b): # a write's commands (their bytes), or None if one is split
+    out = []; i = 0
+    while i < len(b): n = 1 + (17 if b[i] == 162 else HL.NARGS.get(b[i], 0)); out.append(b[i:i + n]); i += n
+    return out if i == len(b) else None
+burst = sum(([127, 100 + k % 50] for k in range(64)), []) + [127, 201] # (128 + 2 bytes)
+frames = ([162] + [64] * 17) * 3 # (the flash updater's: not paced)
+for n in (2, 3):
+    c = FakeChain(n); c.hats = [LogHat(c, i) for i in range(n)]; link = HL.HatLink(c.hats)
+    link.write([0, 20 + n - 1]); t0 = time.perf_counter(); link.write(burst + frames + [53, n - 1, 157]); r = link.read(26)
+    log = c.hats[0].log; cs = [commands(b) for t, b in log]
+    paced = [(t, sum(len(x) for x in cl if x[0] != 162)) for (t, b), cl in zip(log, cs) if cl]
+    most = max(sum(k for u, k in paced if t <= u < t + 1e-3) for t, k in paced)
+    check(None not in cs and most <= 7 and [B['thresh'] for B in c.b] == [201] * n and r[1:2] == bytes([201])
+          and any(len(b) >= 54 for t, b in log),
+          f'{n} boards, a burst of 65 commands to board 0\'s hat: at most {most} bytes in any 1 ms (7), {len(log)} writes, '
+          f'none splits a command: {None not in cs}; every board took the last {[B["thresh"] for B in c.b]}; the 162 frames unpaced')
+c = FakeChain(1); c.hats = [LogHat(c, 0)]; link = HL.HatLink(c.hats); link.write(burst)
+check(len(c.hats[0].log) == 1 and c.b[0]['thresh'] == 201, f'one board: the burst in one write ({len(c.hats[0].log)})')
 
 print('update:')
 import libs.firmwareupdate as fu
