@@ -113,6 +113,19 @@ except NameError:
     class DeviceError(Exception):
         pass
 
+class HoldingPort:
+    # (firmware <32) The boards' serial port, holding a command back while a board may still be waiting for a trigger
+    # after an event request that got no event back: until firmware 32 a board waiting for a trigger takes no bytes at
+    # all (for up to 2 s), so the command would be lost (see waitforboardidle). Event requests and primes go out at once
+    # (writenow, from sendrequest): losing one of those costs only that event.
+    def __init__(self, port, scope): object.__setattr__(self, '_port', port); object.__setattr__(self, '_scope', scope)
+    def write(self, b):
+        if self._scope.boarddeaf: self._scope.waitforboardidle()
+        return self._port.write(b)
+    def writenow(self, b): return self._port.write(b)
+    def __getattr__(self, name): return getattr(self._port, name)
+    def __setattr__(self, name, value): setattr(self._port, name, value) # (its timeout, ...)
+
 class Haasoscope():
     
     def __init__(self):
@@ -137,9 +150,7 @@ class Haasoscope():
         self.usbserports=[] # (slow USB2: the serial port of each in usbser)
         self.hatlink=False # whether the commands go over the USB2 hats (self.ser is then a hatlink.HatLink)
         self.texts = []
-        self.xdata=np.arange(self.num_samples)
-        self.xdata2=np.arange(self.num_samples*2) # for oversampling
-        self.xdata4=np.arange(self.num_samples*4) # for over-oversampling
+        self.setnumsamples(self.num_samples) # (the x values)
         self.ydata = []
         ysampdatat=np.zeros(self.nsamp*len(max10adcchans)); self.ysampdata=np.reshape(ysampdatat,(len(max10adcchans),self.nsamp))
         self.xsampdata=np.arange(self.nsamp)
@@ -243,6 +254,25 @@ class Haasoscope():
         self.ser.write(bytearray([myb[1]]))
         #print "Trigger point is",256*myb[0]+1*myb[1]
 
+    def oldfirmwaresetup(self):
+        # What init does for older firmware, once it knows the boards' versions, before it sends their settings
+        if self.minfirmwareversion<32 and not self.hatlink and not isinstance(self.ser, HoldingPort):
+            self.ser = HoldingPort(self.ser, self) # (commands wait for a board that may still be waiting for a trigger)
+        if self.minfirmwareversion<20: self.restoreboardstate() # (before init's toggles: see notestate)
+        maxsamples = int(pow(2,self.boardramwidth())/pow(2,sendincrement))
+        if self.num_samples>maxsamples: # (it would send fewer than asked for, and every event would be short)
+            print("firmware",self.minfirmwareversion,"records",pow(2,self.boardramwidth()),"samples: using",maxsamples,"instead of",self.num_samples)
+            self.setnumsamples(maxsamples)
+
+    def setnumsamples(self,n):
+        # The samples per channel each event has, and what depends on it (init sends it to the boards)
+        self.num_samples = int(n)
+        self.num_bytes = int(self.num_samples*num_chan_per_board) #num bytes per board
+        self.sertimeout = 0.25+self.num_bytes*8*11.0/self.brate #time to wait for serial response
+        self.xdata=np.arange(self.num_samples)
+        self.xdata2=np.arange(self.num_samples*2) # for oversampling
+        self.xdata4=np.arange(self.num_samples*4) # for over-oversampling
+
     def tellsamplessend(self):
         #tell it the number of samples to send
         self.ser.write(bytearray([122]))
@@ -291,10 +321,13 @@ class Haasoscope():
             if useftdi and self.dofastusb and not self.domt:
                 for usb in range(len(self.usbser)):
                     self.usbser[usb].read_data_set_chunksize( int((self.num_bytes + self.fastusbpadding*num_chan_per_board) * 514/512 + 100) )
+        self.notestate()
         print("dologicanalyzer is now",self.dologicanalyzer)
 
     def toggle_fastusb(self):
         self.ser.write(bytearray([58]))
+        self.fastusbsent = not self.fastusbsent
+        self.notestate()
         print("toggled fast usb writing")
 
     def toggle_checkfastusbwriting(self):
@@ -304,6 +337,7 @@ class Haasoscope():
             print("the fast USB2 cross-check needs the serial port for commands (its copy comes back that way)"); return
         self.ser.write(bytearray([59]))
         self.checkfastusbwriting = not self.checkfastusbwriting
+        self.notestate()
         print("toggled checkfastusbwriting to",self.checkfastusbwriting)
 
     minfirmwareversion=255
@@ -320,6 +354,20 @@ class Haasoscope():
                 return 0
         self.ser.write(bytearray([147])) #request the firmware version byte
         self.ser.timeout=0.1; rslt = self.ser.read(1); self.ser.timeout=self.sertimeout # reduce the serial timeout temporarily, since the old firmware versions will return nothing for command 147
+        if len(rslt)==0 and not self.hatlink:
+            # After a run that didn't end cleanly a board may still be busy, and deaf: before firmware 32, waiting up
+            # to 2 s for a trigger; before 24, with USB2 readout on, writing an event to its hat until something reads
+            # the hat's port. Read the hats' ports, wait, and ask again.
+            print("no firmware version from board",board,"- asking again once it can be listening")
+            if not self.dofastusb:
+                for p in self.usbser: self.drainport(p, 0.3)
+            time.sleep(2.1)
+            self.drain_serial()
+            oldtime = time.time() # (the time taken is that of this last try)
+            if board<10: self.ser.write(bytearray([30 + board]))
+            else: self.ser.write(bytearray([53, board]))
+            self.ser.write(bytearray([147]))
+            self.ser.timeout=0.1; rslt = self.ser.read(1); self.ser.timeout=self.sertimeout
         byte_array = unpack('%dB'%len(rslt),rslt)
         firmwareversion=0
         if len(byte_array)>0: firmwareversion=byte_array[0]
@@ -373,20 +421,26 @@ class Haasoscope():
         self.ser.write(bytearray([tp]))
         if self.db: print("Trigger type is",tp)
         
+    def boardramwidth(self):
+        # log2 of the samples a board records: 4096 before firmware 18 (v8 boards, and v9 boards' first firmware), 8192
+        # since. (Firmware 18 built before May 27 2021 also had 4096: such a board needs -r12 or less.)
+        return 12 if self.minfirmwareversion<18 else max_ram_width
+
     def settriggertime(self,ttt):
         #tell it the trigger time over/under threshold required
         if ttt>self.num_samples and ttt>10:
             print("trigger time over/under thresh can't be bigger than num samples",self.num_samples); return
-        if ttt>pow(2,max_ram_width)-1: # (8192, allowed with -r13, overflowed into the flag bit below, which turned it off)
-            print("trigger time over/under thresh can't be bigger than",pow(2,max_ram_width)-1); ttt=pow(2,max_ram_width)-1
+        rw = self.boardramwidth() # (the time goes in triggertot's low rw bits, and the flag in the bit above them)
+        if ttt>pow(2,rw)-1: # (all the samples, 2^rw, overflowed into the flag bit below, which turned it off)
+            print("trigger time over/under thresh can't be bigger than",pow(2,rw)-1); ttt=pow(2,rw)-1
         self.triggertimethresh=ttt # (so the GUI can show it)
         usedownsamplefortriggertot=True
-        if usedownsamplefortriggertot: ttt+=pow(2,max_ram_width) #set bit [ram_width] (max) = 1
+        if usedownsamplefortriggertot: ttt+=pow(2,rw) #set bit [ram_width] (max) = 1
         self.ser.write(bytearray([129]))
         myb=bytearray.fromhex('{:04x}'.format(ttt))
         self.ser.write(bytearray([myb[0]]))
         self.ser.write(bytearray([myb[1]]))
-        print("trigger time over/under thresh now",256*myb[0]+1*myb[1]-pow(2,max_ram_width),"and usedownsamplefortriggertot is",usedownsamplefortriggertot)
+        print("trigger time over/under thresh now",256*myb[0]+1*myb[1]-pow(2,rw),"and usedownsamplefortriggertot is",usedownsamplefortriggertot)
 
     def settrigcoin(self,coin):
         #set the number of coincidence trigger channels required
@@ -417,12 +471,17 @@ class Haasoscope():
         self.ser.write(bytearray([theboard*num_chan_per_board+chanonboard])) # the channels are numbered differently in the firmware
 
     def set_ext_trig_delay(self,delay):
+        if self.minfirmwareversion<19: # (came during firmware 18; a board without it takes the delay byte as a command of its own)
+            print("Need firmware 19 or greater to set the external trigger delay"); return
         self.ser.write(bytearray([56,delay]))
         print("Set ext trig delay to",delay)
 
     def donoselftrig(self):
+        if self.minfirmwareversion<18:
+            print("Need firmware 18 or greater for no self trigger"); return
         self.ser.write(bytearray([57]))
         self.noselftrig = not self.noselftrig
+        self.notestate()
         print("Toggled no self trig for boards to",self.noselftrig)
 
     def setdaclevelforchan(self,chan,level):
@@ -498,6 +557,11 @@ class Haasoscope():
         return(int_type ^ mask)
   
     def sendi2c(self,whattosend,board=200,wait=.02): # wait: pause before and after (see resetchips for a shorter one)
+        # Before firmware 27 a board drops an I2C write that comes while its I2C bus is busy (with one of its LED
+        # updates, say): send those twice. (These writes set registers, so a second one does no harm.)
+        for copy in range(2 if self.minfirmwareversion<27 else 1): self.sendi2conce(whattosend,board,wait)
+
+    def sendi2conce(self,whattosend,board,wait):
         db2=False
         time.sleep(wait)
         myb=bytearray.fromhex(whattosend)
@@ -543,7 +607,9 @@ class Haasoscope():
         # The data 1/16 of a period (1.0 ns at 125 MHz) later than the ADCs' power-on default, in the middle of the
         # window where the FPGA samples them right: at the default it samples only 1-1.5 ns from where they start to
         # change, with about 4 ns to spare on the other side (measured with tests/adc_timing_check.py, firmware 34).
-        self.tellSPIsetup(50)
+        # Firmware 31 began capturing the ADCs' data in the I/O registers; before, they were captured further from
+        # the pins, with other delays, and that firmware was made for the ADCs' default timing: leave it there.
+        if self.minfirmwareversion>=31: self.tellSPIsetup(50)
 
     def resetchips(self):
         # Put the settings of the board's own chips back to their power-on state, before setting them up. Unlike the
@@ -561,10 +627,16 @@ class Haasoscope():
             for reg in ("05","0a","02","03","04","05","0c","0d"):
                 self.sendi2c(chip+" "+reg+" 00", wait=wait)
 
+    def activateboard(self,board):
+        # Make a board the active one: its answers then come back through the boards before it
+        if self.minfirmwareversion>=17: self.ser.write(bytearray([53, board]))
+        else: self.ser.write(bytearray([30 + board])) # (before 17 there's no 53: its board byte would be taken as an ID command, 0-9)
+
     def readi2c(self,chip,reg,board):
-        # (firmware 27+) Read a register of an I2C chip on a board, or None if no answer came. A 146 answers with what
-        # the board's previous I2C read got (a read takes a while), so ask twice.
-        self.ser.write(bytearray([53, board])) # make the board active (its answer then comes through the others)
+        # Read a register of an I2C chip on a board, or None if no answer came. A 146 answers with what the board's
+        # previous I2C read got (a read takes a while), so ask twice. Before firmware 27 a board ignores the request
+        # while its I2C bus is busy (with an LED update, say), and then nothing comes back.
+        self.activateboard(board) # (its answer then comes through the others)
         r = b""
         for i in range(2):
             self.ser.reset_input_buffer()
@@ -576,12 +648,11 @@ class Haasoscope():
     def badchips(self):
         # The board chips that didn't come up as set, where the firmware lets us check: a list of descriptions.
         bad = []
-        if self.minfirmwareversion>=27: # the port expanders: their layout (IOCON) and port A as outputs (IODIRA)
-            for b in range(num_board):
-                for chip in (0x20,0x21):
-                    iocon, iodira = self.readi2c(chip,0x0a,b), self.readi2c(chip,0x00,b)
-                    if iocon!=0 or iodira!=0: bad.append("board %d port expander 0x%02x (IOCON %s, IODIRA %s, expect 0 and 0)"%(b,chip,iocon,iodira))
-            self.ser.write(bytearray([53, num_board-1])) # (the last board active again, as getfirmwareversion left it)
+        for b in range(num_board): # the port expanders: their layout (IOCON) and port A as outputs (IODIRA)
+            for chip in (0x20,0x21):
+                iocon, iodira = self.readi2c(chip,0x0a,b), self.readi2c(chip,0x00,b)
+                if iocon!=0 or iodira!=0: bad.append("board %d port expander 0x%02x (IOCON %s, IODIRA %s, expect 0 and 0)"%(b,chip,iocon,iodira))
+        self.activateboard(num_board-1) # (the last board active again, as getfirmwareversion left it)
         if self.minfirmwareversion>=25: bad += self.badadcs()
         return bad
 
@@ -789,6 +860,7 @@ class Haasoscope():
             self.waitforboardidle() # so the board hears the toggle
             self.dousb = not self.dousb
             self.ser.write(bytearray([137]))
+            self.notestate()
             print("dousb toggled to",self.dousb,"and dofastusb is",self.dofastusb,"and dousbparallel is",self.dousbparallel)
             self.telltickstowait()
 
@@ -814,6 +886,8 @@ class Haasoscope():
         print("no board data over USB2 (is there a USB2 hat on the board?) - using serial readout instead")
         if self.minfirmwareversion<24:
             print("WARNING: firmware <24 hangs waiting for a missing USB2 hat - power cycle the board if it stops responding")
+            if not self.dofastusb: # (one writing to a hat whose port nothing read finishes once something does: read them)
+                for p in self.usbser: self.drainport(p, 0.3)
         self.toggledousb() # sends 137 (once the board's USB2 write has timed out, firmware >=24), so the board sends its events over serial again
         self.closeusbports()
 
@@ -826,11 +900,13 @@ class Haasoscope():
     def togglehighres(self):#toggle whether to do highres averaging during downsampling or not
             self.ser.write(bytearray([143]))
             self.dohighres = not self.dohighres
+            self.notestate()
             print("do highres is",self.dohighres)
     
     def toggleuseexttrig(self):#toggle whether to use the external trigger input or not
             self.ser.write(bytearray([144]))
             self.useexttrig = not self.useexttrig
+            self.notestate()
             print("useexttrig is",self.useexttrig)
     
     def toggletriggerchan(self,tp):
@@ -838,23 +914,27 @@ class Haasoscope():
         self.ser.write(bytearray([130]))
         self.writefirmchan(tp)
         self.trigsactive[tp] = not self.trigsactive[tp]
+        self.notestate()
         if self.db: print("Trigger toggled for channel",tp)
 
     def toggleautorearm(self):
         #tell it to toggle the auto rearm of the tirgger after readout
         self.ser.write(bytearray([139]))
         self.autorearm = not self.autorearm
+        self.notestate()
         print("Trigger auto rearm now",self.autorearm)
         if self.db: print(time.time()-self.oldtime,"priming trigger")
         self.ser.write(bytearray([100])) # prime the trigger one last time
 
     def toggle_clk_last(self):
+        if self.minfirmwareversion<18:
+            print("Need firmware 18 or greater to output the clock from the last board"); return
         self.ser.write(bytearray([54]))
         print("Toggled clock output from the last board")
 
     def toggle_allow_same_chan_coin(self):
         if self.minfirmwareversion<21:
-            print("Need firmware 21 or greater to toggle allowance of same channel coincidence!")
+            print("Need firmware 21 or greater to toggle allowance of same channel coincidence!"); return
         self.ser.write(bytearray([150]))
         print("Toggled allow same channel coincidence")
 
@@ -929,6 +1009,8 @@ class Haasoscope():
         self.selectedchannel=chan # needed for setdacvalue
         self.setdacvalue()
         print("Gain switched for channel",chan,"to",self.gain[chan])
+        if self.minfirmwareversion<27: self.checkgainport(num_board-1-int(chan/num_chan_per_board))
+        self.notestate()
 
     def oversamp(self,chan):
         #tell it to toggle oversampling for this channel
@@ -947,7 +1029,23 @@ class Haasoscope():
         if self.dooversample[chan] and self.downsample>0: self.telldownsample(0) # must be in max sampling mode for oversampling to make sense
         self.ser.write(bytearray([141]))
         self.writefirmchan(chan)
+        if self.minfirmwareversion<27: self.checkgainport(num_board-1-int(chan/num_chan_per_board))
+        self.notestate()
         return 1
+
+    def checkgainport(self,board):
+        # (before firmware 27) A gain or oversampling switch is the board's I2C write of port A of its first port
+        # expander (the gain relays in bits 0-3, the oversampling switches in 4-5: 0 is on), which it drops if its I2C
+        # bus is busy. Read the port back, and set it if it isn't as it should be.
+        first = (num_board-1-board)*num_chan_per_board # (the library's first channel on this board)
+        want = sum((1-int(self.gain[first+c]))<<c for c in range(num_chan_per_board))
+        want |= sum((0 if self.dooversample[first+c] else 1)<<(4+c) for c in range(2))
+        time.sleep(0.005) # (the board's own write first)
+        got = self.readi2c(0x20,0x14,board) # OLATA: what port A is set to
+        self.activateboard(num_board-1) # (the last board active again, as getfirmwareversion left it)
+        if got!=want:
+            print("board",board,"gain and oversampling port",got,"instead of",want,"- setting it")
+            self.sendi2c("20 12 %02x"%want, board)
     
     def overoversamp(self):
         if self.selectedchannel%4: 
@@ -965,6 +1063,83 @@ class Haasoscope():
             print("no more over-oversampling")
             return 0
 
+    # Before firmware 20, 147 doesn't put a board's modes back to their power-up state (later firmware does that at
+    # every startup), so a run that ends without cleanup (a crash, or the program killed) leaves them as it set them,
+    # and the next run's toggle commands then turn them the wrong way (USB2 readout on when it thinks it's off, ...).
+    # For those boards the library notes the modes it has changed in statefile, as it changes them, and cleanup clears
+    # the note. At startup, a note left behind means the last run didn't clean up: if the boards' power was cycled
+    # since (their first port expander's IODIRA reads 0xff, its power-up value, which setupi2c sets to 0), their modes
+    # are at power-up; if not, the library toggles the noted ones back first.
+    statefile = os.path.join(os.path.expanduser("~"), ".haasoscope_boardstate.json")
+    statenoting = False # (set once restoreboardstate has run)
+    notedstate = None
+    fastusbsent = False # whether the boards' fast USB2 writer is on (58 toggles it)
+
+    def boardstate(self):
+        # The modes this run changed from the boards' power-up state, and how to toggle each back (see notestate)
+        nc = num_board*num_chan_per_board
+        s = dict(usb=self.dousb, highres=self.dohighres, exttrig=self.useexttrig, autorearm=self.autorearm,
+                 noselftrig=self.noselftrig, logic=self.dologicanalyzer, checkfastusb=self.checkfastusbwriting,
+                 fastusb=self.fastusbsent)
+        s = {k: True for k, v in s.items() if v}
+        for k, l in (('gain', [c for c in range(nc) if self.gain[c]==0]), ('trigoff', [c for c in range(nc) if not self.trigsactive[c]]),
+                     ('oversamp', [c for c in range(nc) if self.dooversample[c]])):
+            if l: s[k] = [int(c) for c in l]
+        return s
+
+    def portname(self): return str(getattr(self.ser, 'port', self.serport))
+
+    def readstatenotes(self):
+        try:
+            with open(self.statefile) as f: notes = json.load(f)
+            return notes if isinstance(notes, dict) else {}
+        except Exception: return {}
+
+    def writestatenote(self, note):
+        notes = self.readstatenotes()
+        if note: notes[self.portname()] = note
+        else: notes.pop(self.portname(), None)
+        try:
+            if notes:
+                with open(self.statefile, 'w') as f: json.dump(notes, f)
+            elif os.path.exists(self.statefile): os.remove(self.statefile)
+        except Exception as e: print("couldn't note the boards' modes in", self.statefile, ":", e)
+
+    def notestate(self):
+        # (firmware <20) Note the modes changed from power-up, if they changed since the last note
+        if not self.statenoting or self.minfirmwareversion>=20: return
+        s = self.boardstate()
+        if s == self.notedstate: return
+        self.notedstate = s
+        self.writestatenote(dict(s, num_board=num_board) if s else None)
+
+    def restoreboardstate(self):
+        # (firmware <20, at startup) Put back the modes a run that didn't clean up left changed: see notestate
+        note = self.readstatenotes().get(self.portname())
+        self.statenoting = True
+        if not note: return
+        self.notedstate = None
+        modes = [k for k in note if k!='num_board']
+        fresh = [self.readi2c(0x20,0x00,b) for b in range(num_board)] # IODIRA: 0xff at power-up, 0 once set up
+        self.activateboard(num_board-1)
+        if all(v==0xff for v in fresh):
+            print("the last run didn't end cleanly, but the boards' power was cycled since: their modes are as at power-up")
+        elif all(v==0 for v in fresh) and note.get('num_board')==num_board:
+            print("the last run didn't end cleanly: turning back the modes it left changed:", ", ".join(modes))
+            cmds = dict(usb=[137], highres=[143], exttrig=[144], autorearm=[139], noselftrig=[57], logic=[145,4],
+                        checkfastusb=[59], fastusb=[58])
+            for k in modes:
+                if k in cmds: self.ser.write(bytearray(cmds[k]))
+            for k, cmd in (('gain',134), ('trigoff',130), ('oversamp',141)):
+                for c in note.get(k, []):
+                    self.ser.write(bytearray([cmd])); self.writefirmchan(c)
+                    time.sleep(0.005) # (the gain and oversampling switches are I2C writes: one at a time)
+        else:
+            print("WARNING: the last run didn't end cleanly, and left these modes changed:", ", ".join(modes),
+                  "- they may still be (the boards can't say whether their power was cycled since:", fresh, ").",
+                  "If events look wrong, cycle the boards' power and start again.")
+        self.writestatenote(None)
+
     def resetchans(self):
         for chan in np.arange(num_board*num_chan_per_board):
             if self.gain[chan]==0:
@@ -979,6 +1154,7 @@ class Haasoscope():
         if self.dousb:    
             self.ser.write(bytearray([137]))
             self.dousb=False
+            self.notestate()
             print("dousb set back to",self.dousb)
     
     def telldownsample(self,ds):
@@ -1666,7 +1842,8 @@ class Haasoscope():
                     print(byte_array[12:16], mean_c3)
                 if self.minfirmwareversion>=32: # it sums over the event's samples, rounded down to a power of 2, less the shift at each end
                     nsummed = 2**int(np.log2(min(self.num_samples*pow(2,sendincrement), 2**max_ram_width))) - 2*self.numtoshift - 1
-                else: nsummed = 2**max_ram_width - 2*self.numtoshift - 1 # the FPGA sums over its whole sample RAM, less the shift at each end (firmware 27-31)
+                elif self.minfirmwareversion>=27: nsummed = 2**max_ram_width - 2*self.numtoshift - 1 # the FPGA sums over its whole sample RAM, less the shift at each end (firmware 27-31)
+                else: nsummed = 4096 - 2*self.numtoshift - 1 # (before 27) over the first 4096 samples, less the shift at each end, whatever the RAM's size
                 r1_fpga/=nsummed
                 r2_fpga/=nsummed
                 ampl_fpga = np.sqrt(r1_fpga*r1_fpga+r2_fpga*r2_fpga)
@@ -1815,8 +1992,12 @@ class Haasoscope():
 
     def drain_usb(self,board,quiet=0.05):
         # Like drain_serial, for a board's (non-fast) USB2 port
+        try: self.drainport(self.usbser[self.usbsermap[board]], quiet)
+        except Exception: pass
+
+    def drainport(self,p,quiet=0.05):
+        # Like drain_serial, for a (non-fast) USB2 port
         try:
-            p = self.usbser[self.usbsermap[board]]
             old_timeout = p.timeout
             p.timeout = quiet
             p.reset_input_buffer()
@@ -1886,7 +2067,7 @@ class Haasoscope():
                 self.drain_serial(self.serialidle) # let any late tail of the bad copy go by, so the board is listening again
                 self.nretries += 1
                 self.adaptretries += 1
-                self.ser.write(bytearray([153,board]))
+                self.sendrequest(bytearray([153,board]))
                 self.requesttime = time.time()
                 if self.dolockin: self.getlockindata(board)
             r = self.read_serial_exact(n+2, self.serialidle, self.acquiretime() if attempt==0 else 0.) # (a re-request re-sends the same event)
@@ -1895,6 +2076,39 @@ class Haasoscope():
             if self.db: print(time.time()-self.oldtime,"bad event from board",board,"attempt",attempt,": got",len(r),"of",n+2,"bytes")
             if len(r)==0: break # the board sent nothing: don't ask again (it may still be waiting for a trigger)
         return b"", b""
+
+    verifyoldevents = True # (firmware <25, over serial) read each event twice, and use it when the copies agree: see read_serial_plain
+    def read_serial_plain(self,board,request):
+        # Read one event asked for with request (51 or 10+board: firmware <25, with no checksum), and its logic
+        # analyzer bytes if on. Returns (event bytes, logic analyzer bytes): short ones if they didn't all come, or two
+        # empty byte strings if no two copies agreed.
+        # Over serial, bytes get lost or garbled now and then (see read_serial_checked), and without a checksum nothing
+        # would catch it. But these boards keep an event until the trigger is primed again (100), and send the same
+        # one each time they're asked: so with verifyoldevents ask for it again, and use it when two copies agree; if
+        # they don't, ask again (up to serialretries times). Not with autorearm, which primes the trigger again as the
+        # event goes out, nor with the lock-in, whose bytes (sent first) getlockindata reads. The first byte (channel 0's
+        # sample 0) isn't compared: the first copy after a prime has a stale one (see getdata).
+        nev = int(self.num_bytes)
+        nlogic = int(self.num_bytes/num_chan_per_board) if self.dologicanalyzer else 0
+        n = nev+nlogic
+        r = self.read_serial_exact(n, wait=self.acquiretime())
+        if len(r)<n or not self.verifyoldevents or self.autorearm or self.dolockin: return r[:nev], r[nev:]
+        copies = [r]
+        for attempt in range(self.serialretries+1):
+            self.sendrequest(request)
+            c = self.read_serial_exact(n, self.serialidle)
+            if len(c)==n:
+                if any(c[1:]==p[1:] for p in copies): return c[:nev], c[nev:] # (two copies agree)
+                copies.append(c)
+            else: self.drain_serial(self.serialidle) # (let a late tail go by, so the board is listening again)
+            self.nretries += 1
+            if self.db: print(time.time()-self.oldtime,"event copies from board",board,"don't agree, attempt",attempt)
+        if not self.db and self.rollingtrigger: print("no two copies of the event from board",board,"agreed - dropped")
+        return b"", b""
+
+    def sendrequest(self,b):
+        # Send an event request or a prime: at once, even while a board may still be waiting for a trigger (see HoldingPort)
+        getattr(self.ser, 'writenow', self.ser.write)(b)
 
     def adapt_serial_delay(self):
         # Called once per event read with a checksum. Every adaptwindow events, look at how many had to be
@@ -1935,13 +2149,11 @@ class Haasoscope():
     def getdata(self,board):
         usecrc = not self.dousb and self.minfirmwareversion>=25 # serial readout with a checksum, re-requesting bad events
         rsltslow = None # (the fast USB2 cross-check's serial copy of the event: only read on that path)
+        if usecrc: request = bytearray([153,board])
+        elif self.minfirmwareversion>=17: request = bytearray([51,board])
+        else: request = bytearray([10 + board])
         if not self.dousb or not self.dousbparallel:
-            if usecrc:
-                self.ser.write(bytearray([153,board]))
-            elif self.minfirmwareversion>=17:
-                self.ser.write(bytearray([51,board]))
-            else:
-                self.ser.write(bytearray([10 + board]))
+            self.sendrequest(request)
             self.requesttime = time.time()
             if self.db: print(time.time()-self.oldtime,"asked for data from board",board)
             if self.dolockin: self.getlockindata(board)
@@ -1987,7 +2199,7 @@ class Haasoscope():
             # taken as commands of their own)
             if self.adaptiveserialdelay and rslt: self.adapt_serial_delay()
         else:
-            rslt = self.read_serial_exact(int(self.num_bytes), wait=self.acquiretime())
+            rslt, rsltlogic = self.read_serial_plain(board, request)
         if self.flyingfast: return
         if self.db: print(time.time()-self.oldtime,"getdata wanted",self.num_bytes+padding*num_chan_per_board,"bytes and got",len(rslt),"from board",board)
         if len(rslt)==self.num_bytes+padding*num_chan_per_board:
@@ -1998,6 +2210,10 @@ class Haasoscope():
                          np.frombuffer(rslt,dtype=np.int8,count=self.num_samples,offset=1*self.num_samples+2*padding-endpadding),
                          np.frombuffer(rslt,dtype=np.int8,count=self.num_samples,offset=2*self.num_samples+3*padding-endpadding),
                          np.frombuffer(rslt,dtype=np.int8,count=self.num_samples,offset=3*self.num_samples+4*padding-endpadding) ]
+            if self.minfirmwareversion<26 and not self.dofastusb:
+                # Before firmware 26 the first byte of an event (serial or slow USB2) went out before the board's RAM had
+                # its value: channel 0's sample 0 is the value read last, from before. Show the next sample's instead.
+                self.ydata[0] = self.ydata[0].copy(); self.ydata[0][0] = self.ydata[0][1]
             if self.checkfastusbwriting and (rsltslow is None or len(rsltslow)<self.num_bytes):
                 print("fast USB2 cross-check: no whole serial copy of the event (",0 if rsltslow is None else len(rsltslow),"bytes)")
             elif self.checkfastusbwriting:
@@ -2050,10 +2266,8 @@ class Haasoscope():
                 except Exception as e:
                     print(type(e).__name__, "Error reading from USB2", self.usbsermap[board])
                     return
-            elif usecrc:
-                rslt = rsltlogic # already read and checked together with the event
             else:
-                rslt = self.read_serial_exact(logicbytes)
+                rslt = rsltlogic # (serial: already read, and checked, together with the event)
             if self.db: print(time.time()-self.oldtime,"getdata wanted",logicbytes,"logic bytes and got",len(rslt),"from board",board)
             if len(rslt)==logicbytes+padding:
                 self.ydatalogic=np.frombuffer(rslt,dtype=np.uint8,count=self.num_samples,offset=padding-endpadding)
@@ -2141,7 +2355,7 @@ class Haasoscope():
             if self.db: print(time.time()-self.oldtime,"asked for data from all boards")
         elif not self.autorearm:
             if self.db: print(time.time()-self.oldtime,"priming trigger")
-            self.ser.write(bytearray([100]))
+            self.sendrequest(bytearray([100]))
         status = 0
         self.timedout=False
         self.max10adcchan=1
@@ -2256,6 +2470,7 @@ class Haasoscope():
                 firmwareversion = self.getfirmwareversion(b)
                 if firmwareversion<self.minfirmwareversion: self.minfirmwareversion=firmwareversion
             print("minimum firmwareversion of all boards is",self.minfirmwareversion)
+            self.oldfirmwaresetup()
             self.maxdownsample=15 # slowest I can run
             if self.minfirmwareversion>=5: #updated firmware
                 self.maxdownsample=min(15 +(max_ram_width-ram_width), 18) # can add max_ram_width-ram_width when using newer firmware, but not more than 22
@@ -2342,6 +2557,7 @@ class Haasoscope():
             if self.dologicanalyzer: self.togglelogicanalyzer()
             if self.dofastusb: self.toggle_fastusb()
             if self.checkfastusbwriting: self.toggle_checkfastusbwriting()
+            if self.statenoting and self.minfirmwareversion<20: self.writestatenote(None) # (all back as at power-up: see notestate)
             if self.serport!="" and hasattr(self,'ser'):
                 self.shutdownadcs()
                 if self.hatlink: self.ser.sync() # (the boards have then read their last commands: the hats' mode can change)

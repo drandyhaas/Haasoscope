@@ -14,6 +14,16 @@ usage: python host_check.py
   exit      a startup that quits because a board doesn't send its unique ID turns the ADCs off first (they were left on).
   rates     before firmware 32, with the rolling trigger off, the trigger rates aren't read (the board ignores commands
             while it waits for a trigger), and old numbers aren't shown as new.
+  old firmware  (v8 boards' firmware 5, and v9 boards' before 32) the trigger time's flag bit is just above the board's
+            sample bits (4096 samples before firmware 18); the lock-in sums are divided by the samples they cover;
+            no more samples are used than the board records; commands it doesn't have aren't sent (an argument would
+            become a command); I2C reads make the board active the way it knows (30+board before 17); before 27 I2C
+            writes go twice, and the gain port is read back and set again if a switch was lost; before 25 each serial
+            event is read twice and used when two copies agree (it's dropped if none do), and before 26 channel 0's
+            stale sample 0 is replaced; before 32 a command waits while a board may be waiting for a trigger (a
+            request doesn't); before 20 the modes a run changes are noted, and turned back at the next startup if it
+            crashed and the board wasn't power cycled (a warning if it can't tell); and a board that doesn't answer
+            its version at startup is asked again, once its hat's port is read and it has stopped waiting.
   usb2      which USB2 mode the library picks: fast when a hat can do it, else slow on the hat's serial port (not on a
             HaasoscopePro's FT232H), none when there's no hat; ports set by hand are used as they are; and going from
             fast to slow releases the fast connections and takes the hats' serial ports; (firmware 35+) commands go
@@ -73,11 +83,14 @@ ds = [wr[i + 1][0] for i in range(len(wr) - 1) if wr[i] == bytes([124])]
 check(d.downsample == 3 and ds[-1:] == [3], f'downsample {d.downsample} afterwards, last 124 sent {ds[-1:]} (expect 3, [3])')
 
 print('adc setup:')
-d = scope()
+d = scope(31)
 with contextlib.redirect_stdout(io.StringIO()): d.resetchips(); d.setupadcs()
 s = d.ser.sent()
 check(bytes([131, 3, 0xb8]) in s and s.find(bytes([131, 3, 0xb8])) > s.find(bytes([131, 10, 0x5a])) >= 0,
       "the ADCs' data timing set to 0xb8 (DTIME 0), after their reset")
+d = scope(30)
+with contextlib.redirect_stdout(io.StringIO()): d.resetchips(); d.setupadcs()
+check(bytes([131, 3, 0xb8]) not in d.ser.sent(), "before firmware 31 the ADCs' data timing stays at its default")
 
 print('period:')
 d = scope(); d.downsample = 2; d.sincresample = 0
@@ -162,6 +175,123 @@ for fw, rolling, wantread in ((30, False, False), (30, True, True), (32, False, 
     shown = 'Trigger rates per board' in text
     check(read == wantread and shown == wantread,
           f'firmware {fw}, rolling {rolling}: counters {"read" if read else "not read"}, rates {"shown" if shown else "not shown"}')
+
+print('old firmware:')
+L.Haasoscope.statefile = os.path.join(os.path.dirname(os.path.abspath(__file__)), '_boardstate_test.json') # (not the user's)
+if os.path.exists(L.Haasoscope.statefile): os.remove(L.Haasoscope.statefile)
+def sent129(d): # the trigger time sent last with 129
+    w = d.ser.written; i = max(i for i in range(len(w)) if w[i] == bytes([129]))
+    return (w[i + 1][0] << 8) | w[i + 2][0]
+for fw, want in ((5, 10 + 4096), (17, 10 + 4096), (18, 10 + 8192)):
+    d = scope(fw)
+    with contextlib.redirect_stdout(io.StringIO()): d.settriggertime(10)
+    check(sent129(d) == want, f'firmware {fw}: trigger time 10 sent as {sent129(d)} (expect {want}: the flag bit above its {d.boardramwidth()} bits)')
+d = scope(5); d.setnumsamples(4096)
+with contextlib.redirect_stdout(io.StringIO()): d.settriggertime(4096)
+check(sent129(d) == 4095 + 4096, f'firmware 5, all 4096 samples: {sent129(d)} sent (expect {4095 + 4096})')
+
+for fw, n in ((5, 4096), (26, 4096), (27, 8192)): # the samples the lock-in sums are over, less the shift at each end
+    d = scope(fw); d.lockinanalyzedataboard = 0; d.numtoshift = 10; d.debuglockin = False; d.dousb = False
+    d.ser.buf += lockinbytes(-500000, 300000, 120, 130)[:16]
+    with contextlib.redirect_stdout(io.StringIO()): d.getlockindata(0)
+    want = np.hypot(-500000, 300000) / (n - 2 * 10 - 1)
+    check(abs(d.lockinamp - want) < 1e-9 * want, f'firmware {fw}: lock-in amplitude {d.lockinamp:.3f} (expect {want:.3f}, from {n - 21} samples)')
+
+for fw, want in ((5, 4096), (17, 4096), (18, 8192)):
+    d = scope(fw); d.setnumsamples(8192)
+    with contextlib.redirect_stdout(io.StringIO()): d.oldfirmwaresetup()
+    check(d.num_samples == want and d.num_bytes == 4 * want and len(d.xdata) == want,
+          f'firmware {fw}, 8192 samples asked for: {d.num_samples} used (expect {want})')
+
+d = scope(5); d.noselftrig = False
+with contextlib.redirect_stdout(io.StringIO()):
+    d.set_ext_trig_delay(12); d.donoselftrig(); d.toggle_clk_last(); d.toggle_allow_same_chan_coin()
+check(d.ser.written == [] and not d.noselftrig, f'firmware 5: 56, 57, 54 and 150 not sent (sent {d.ser.sent()})')
+d = scope(19)
+with contextlib.redirect_stdout(io.StringIO()): d.set_ext_trig_delay(12)
+check(d.ser.sent() == bytes([56, 12]), f'firmware 19: the external trigger delay sent ({d.ser.sent()})')
+
+d = scope(5); d.ser.answers[146] = lambda: bytes([0x5a])
+v = d.readi2c(0x20, 0x00, 1)
+check(v == 0x5a and bytes([31]) in d.ser.written and 53 not in d.ser.sent(),
+      f'firmware 5: an I2C read makes board 1 active with 31, not 53 (read {v})')
+
+for fw, n in ((26, 2), (27, 1)):
+    d = scope(fw); d.sendi2c("20 12 ff")
+    check(d.ser.written.count(bytes([136])) == n, f'firmware {fw}: an I2C write sent {d.ser.written.count(bytes([136]))} times (expect {n})')
+
+for got, fix in ((0x30, False), (0x31, True), (None, True)): # (all gains low, no oversampling: 0x30)
+    d = scope(5)
+    if got is not None: d.ser.answers[146] = lambda: bytes([got])
+    with contextlib.redirect_stdout(io.StringIO()): d.checkgainport(0)
+    wrote = bytes([136, 2, 0x20, 0x12, 0x30]) in d.ser.sent()
+    check(wrote == fix, f'firmware 5: gain port read back as {got}: {"set again" if wrote else "left"} (expect {"set again" if fix else "left"})')
+
+class Copies(FakeSer): # a board that sends the copies of an event in turn, one for each request (10, 51 or 153)
+    def __init__(self, copies):
+        super().__init__(); self.copies = list(copies)
+        for r in (10, 51, 153): self.answers[r] = lambda: self.copies.pop(0) if self.copies else b''
+def event(n, seed, first=0):
+    e = bytearray(np.random.default_rng(seed).integers(0, 256, n, dtype=np.uint8)); e[0] = first; return bytes(e)
+def readevent(copies, autorearm=False, fw=5):
+    d = scope(fw); d.ser = Copies(copies); d.autorearm = autorearm; d.dousb = False; d.timedout = False
+    with contextlib.redirect_stdout(io.StringIO()): d.getdata(0)
+    return d
+good = event(2048, 1, 7)
+bad = bytearray(good); bad[1000] ^= 4; bad = bytes(bad)
+d = readevent([good, event(2048, 1, 9)])
+check(not d.timedout and d.ser.written.count(bytes([10])) == 2 and bytes(d.ydata[1].view(np.uint8)) == good[512:1024],
+      f'firmware 5: each event read twice, and used when the copies agree ({d.ser.written.count(bytes([10]))} requests)')
+check(int(d.ydata[0][0]) == int(d.ydata[0][1]), "  and channel 0's stale sample 0 replaced by its sample 1")
+d = readevent([good, bad, event(2048, 1, 9)])
+check(not d.timedout and d.ser.written.count(bytes([10])) == 3 and d.nretries == 1,
+      f'  a garbled copy: asked a third time, and the two that agree used ({d.ser.written.count(bytes([10]))} requests)')
+d = readevent([good] + [event(2048, s) for s in range(2, 9)])
+check(d.timedout, '  no two copies agree: the event is dropped')
+d = readevent([bad, good], autorearm=True)
+check(not d.timedout and d.ser.written.count(bytes([10])) == 1, '  with autorearm (a request would wait for a new event): read once')
+t = sum(good) & 0xffff
+d = readevent([good + bytes([t & 255, t >> 8])], fw=26)
+check(d.ser.written == [bytes([153, 0])] and bytes(d.ydata[0][:1].view(np.uint8)) == good[:1],
+      '  firmware 26 (a checksum since 25, and sample 0 right): read once, sample 0 kept')
+
+d = scope(30); waited = []
+d.ser = L.HoldingPort(d.ser, d); d.waitforboardidle = lambda: (waited.append(1), d.boarddeaf.clear())
+d.boarddeaf = {0: 1e12}
+d.sendrequest(bytearray([100])); first = len(waited)
+d.settriggertype(1)
+d.ser.timeout = 0.7
+check(first == 0 and len(waited) == 1 and d.ser._port.timeout == 0.7 and d.ser.sent() == bytes([100, 128, 1]),
+      'firmware 30, a board maybe waiting for a trigger: a prime goes at once, a command waits for it (once)')
+
+def note(): return L.Haasoscope.readstatenotes(L.Haasoscope)
+d = scope(5); d.statenoting = True
+with contextlib.redirect_stdout(io.StringIO()): d.togglehighres(); d.toggleautorearm()
+n1 = note().get('')
+with contextlib.redirect_stdout(io.StringIO()): d.togglehighres(); d.toggleautorearm()
+check(n1 == {'highres': True, 'autorearm': True, 'num_board': 1} and note() == {},
+      f'firmware 5: the modes changed are noted as they change ({n1}), and the note cleared when all are back')
+d = scope(20); d.statenoting = True
+with contextlib.redirect_stdout(io.StringIO()): d.togglehighres()
+check(note() == {}, 'firmware 20 (147 resets the modes): no note')
+for iodira, undo in ((0, True), (0xff, False), (None, False)):
+    L.Haasoscope.writestatenote(scope(5), {'highres': True, 'usb': True, 'logic': True, 'gain': [2], 'num_board': 1})
+    d = scope(5)
+    if iodira is not None: d.ser.answers[146] = lambda: bytes([iodira])
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out): d.restoreboardstate()
+    s = d.ser.sent(); toggled = all(x in s for x in (bytes([143]), bytes([137]), bytes([145, 4]), bytes([134, 2])))
+    check(toggled == undo and note() == {} and d.statenoting,
+          f'a note left by a run that crashed, IODIRA {iodira}: modes {"toggled back" if toggled else "left"} (expect {"toggled back" if undo else "left"}), note cleared')
+    if iodira is None: check('WARNING' in out.getvalue(), "  and the boards can't say if they were power cycled: a warning")
+
+class Late(FakeSer): # a board that answers 147 only the second time it's asked (it was still busy)
+    def __init__(self): super().__init__(); self.n = 0; self.answers[147] = self.version
+    def version(self): self.n += 1; return bytes([5]) if self.n > 1 else b''
+d = scope(); d.ser = Late(); hat = FakeSer(); hat.buf += b'stuck event'; d.usbser = [hat]
+with contextlib.redirect_stdout(io.StringIO()): v = d.getfirmwareversion(0)
+check(v == 5 and hat.buf == b'', f'a board busy at startup: its hat read, and asked again for its version ({v})')
+if os.path.exists(L.Haasoscope.statefile): os.remove(L.Haasoscope.statefile)
 
 print('usb2:')
 class FakePort: # what serial.tools.list_ports.comports() lists

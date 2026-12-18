@@ -381,6 +381,7 @@ class MainWindow(TemplateBaseClass):
 
     def noselftrig(self):
         d.donoselftrig()
+        if self.ui.noselftrigCheck.isChecked()!=bool(d.noselftrig): self.showboardstate() # (the boards' firmware can't do it)
 
     def avg(self):
         d.average = not d.average
