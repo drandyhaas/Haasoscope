@@ -76,13 +76,26 @@ def others_off(): # (in a chain) the other boards' channels don't trigger: the t
     for b in range(nb):
         if b != cur:
             for c in range(4): cmd(130, 4 * b + c)
+evlen = None # the length of the last whole event read (see event)
 def event(board=None): # prime, let the rolling trigger fire (within 0.2 s), read the board's event
     if board is None: board = cur
     ser.reset_input_buffer(); cmd(100); time.sleep(0.3)
     if v < 25: cmd(10 + board); return readall()
-    for i in range(5): # checksummed readout (153): the serial line can lose bytes, so re-request until it's whole
+    # Checksummed readout (153), asked for again (the board sends the same event until it's primed again; channel 0's
+    # sample 0 can differ on the first) until a copy is whole: the serial line can lose bytes (here a quarter of the
+    # copies of a 32 KB event), and a 16-bit sum doesn't change when the bytes lost are zeros, as in a signal clipped at
+    # code 0 (the ADC's top). So a copy with a good sum is taken if it's as long as the last event, or once two agree.
+    global evlen
+    copies = []; empty = 0
+    for i in range(10):
         cmd(153, board); r = readall()
-        if len(r) > 2 and sum(r[:-2]) & 0xffff == r[-2] | r[-1] << 8: return r[:-2]
+        if not r:
+            empty += 1
+            if empty == 3: break # (no event: no trigger came)
+        elif len(r) > 2 and sum(r[:-2]) & 0xffff == r[-2] | r[-1] << 8:
+            r = r[:-2]
+            if len(r) == evlen or any(len(c) == len(r) and c[1:] == r[1:] for c in copies): evlen = len(r); return r
+            copies.append(r)
     return b''
 def check(ok, text):
     global nfail

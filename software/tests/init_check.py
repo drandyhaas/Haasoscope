@@ -50,11 +50,24 @@ def ask(*b):
 def i2cread(chip, reg, b=0): # 146 sends back the byte its previous read got (the read itself takes a while): ask twice
     cmd(53, b) # (board b active: its answer comes back through the boards before it)
     ask(146, chip, reg, b); time.sleep(0.005); r = ask(146, chip, reg, b); return r[0] if r else None
+evlen = None # the length of the last whole event read (see event)
 def event(b=0):
     ser.reset_input_buffer(); cmd(100); time.sleep(0.3)
-    for i in range(5):
+    # Checksummed readout (153), asked for again (the board sends the same event until it's primed again; channel 0's
+    # sample 0 can differ on the first) until a copy is whole: the serial line can lose bytes (here a quarter of the
+    # copies of a 32 KB event), and a 16-bit sum doesn't change when the bytes lost are zeros, as in a signal clipped at
+    # code 0 (the ADC's top). So a copy with a good sum is taken if it's as long as the last event, or once two agree.
+    global evlen
+    copies = []; empty = 0
+    for i in range(10):
         cmd(153, b); r = readall()
-        if len(r) > 2 and sum(r[:-2]) & 0xffff == r[-2] | r[-1] << 8: return r[:-2]
+        if not r:
+            empty += 1
+            if empty == 3: break # (no event: no trigger came)
+        elif len(r) > 2 and sum(r[:-2]) & 0xffff == r[-2] | r[-1] << 8:
+            r = r[:-2]
+            if len(r) == evlen or any(len(c) == len(r) and c[1:] == r[1:] for c in copies): evlen = len(r); return r
+            copies.append(r)
     return b''
 def ramp(x): # rises by the same step nearly every sample, and wraps around
     x = np.frombuffer(x[1:], dtype=np.uint8).astype(int); steps = np.diff(x); rises = steps[steps > -64]

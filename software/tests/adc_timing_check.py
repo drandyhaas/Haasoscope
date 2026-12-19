@@ -46,11 +46,13 @@ def readall():
         c = ser.read(65536)
         if not c: return r
         r += c
+want = None # the event's length once it's set (122): the serial line can lose bytes, and a 16-bit sum doesn't change
+# when the bytes lost are zeros (each copy that comes short is asked for again)
 def event(b=0):
     ser.reset_input_buffer(); cmd(100); time.sleep(0.3)
-    for i in range(5):
+    for i in range(10): # (a quarter of the copies of a 32 KB event come back short here)
         cmd(153, b); r = readall()
-        if len(r) > 2 and sum(r[:-2]) & 0xffff == r[-2] | r[-1] << 8: return r[:-2]
+        if len(r) > 2 and sum(r[:-2]) & 0xffff == r[-2] | r[-1] << 8 and (want is None or len(r) == want + 2): return r[:-2]
     return b''
 vs = []
 for b in range(nb):
@@ -74,6 +76,7 @@ def badfraction(b=0): # per channel: the fraction of the ramp's steps that aren'
     return None if tot.min() == 0 else bad / tot
 
 cmd(122, 0, 0); time.sleep(0.01) # all 8192 samples
+want = 4 * 8192
 cmd(131, 6, 0x50); time.sleep(0.01) # test pattern on
 DEFAULT, DEFREG = 0, 0xB8 # the library's setting (setupadcs): DTIME 0
 dtime = {-3: 0b111, -2: 0b110, -1: 0b101, 0: 0b000, 1: 0b001, 2: 0b010, 3: 0b011}

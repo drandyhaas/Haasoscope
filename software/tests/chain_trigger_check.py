@@ -69,14 +69,16 @@ def ask(*b, n=1):
 def settings(b): # board b's 157: the 24 setting bytes, or None
     cmd(53, b); r = ask(157, n=26)
     return r[:24] if len(r) == 26 and sum(r[:24]) & 0xffff == r[24] | r[25] << 8 else None
+EVBYTES = 4 * 1024 # (4 channels of the 1024 samples that 122 4 0 sets, below)
 def events(): # prime once, then each board's event (checksummed, re-requested if the line lost bytes); b'' if none came
+    # (and its length checked: a 16-bit sum doesn't change when the bytes lost are zeros, as in a signal clipped at code 0)
     ser.reset_input_buffer(); cmd(100); time.sleep(0.05)
     out = []
     for b in range(nb):
         r = b''
         for i in range(4):
             cmd(153, b); r = readall()
-            if len(r) > 2 and sum(r[:-2]) & 0xffff == r[-2] | r[-1] << 8: r = r[:-2]; break
+            if len(r) == EVBYTES + 2 and sum(r[:-2]) & 0xffff == r[-2] | r[-1] << 8: r = r[:-2]; break
             if not r: time.sleep(2.1); break # (no trigger came: the board waited 2 s for one)
             r = b''
         out.append(r)
