@@ -12,7 +12,7 @@ Since firmware 35 a board also takes commands from its USB2 hat, as it does from
 
 `30-39` tells the board with ID 30 less to be the "active" board. For instance, `31` would tell the board with `ID 1` to be active, and all other boards to the right of it to be in "passthrough". Then sending another request for some data with come from the active board, and be passed through the boards to its right. If one wanted to get the board unique max10 string from board `2`, they would send `32` followed by the command to send the unique string (142).
 
-`100` tells all boards to "arm" their triggers, and then record a new event. Note that there is also an auto-rearm mode which will always get a new event after sending the last one (see below). If the board does not record a new event, it will continue to send the same event each time it is asked to send an event.
+`100` tells all boards to "arm" their triggers, and then record a new event. Note that there is also an auto-rearm mode which will always get a new event after sending the last one (see below). If the board does not record a new event, it will continue to send the same event each time it is asked to send an event. In a chain, each board passes the `100` on to the next; with firmware 39+ every board arms when the last one does (within a few clocks), so that they all catch the same trigger, and a board asked for its event before then waits until it has armed. Before 39, each board armed as the `100` reached it, about 7.4 us a board apart.
 
 A board asked for its event (`10-19`, `51`, `153`) waits until it has one: up to 2 s, if the trigger doesn't fire. With firmware 32+ any byte that comes in ends the wait, and is taken as the next command (the event isn't sent: ask again). Before, it ignored everything for those 2 s, so a command sent while no trigger came (e.g. a new threshold in Normal mode) was lost.
 
@@ -62,7 +62,7 @@ At startup (power-up, or a reload of the FPGA), firmware 32+ turns the ADCs off:
 
 With firmware 32+ the sums are over the event's own samples, starting at the first one sent: the number sent (`122`), rounded down to a power of 2 (all 8192 when all are sent), less the shift at each end. They take about 3 ms, whatever the timebase. (Firmware 27-31 summed over all 8192 samples in the memory, from wherever its read pointer was, and took longer the slower the timebase; before 27, the means were wrong and only the first half was used.) `147` sets it back to 0 (firmware 27+).
 
-`139` toggles auto-rearming of the trigger. Without it, you need to send `100` to record a new event each time.
+`139` toggles auto-rearming of the trigger. Without it, you need to send `100` to record a new event each time. Each board re-arms as its own event goes out, so in a chain the boards arm at different times: the software doesn't use it with several boards.
 
 `140` (+ 1 more byte) sets the "runt" trigger threshold for the fast ADC channels.
 
