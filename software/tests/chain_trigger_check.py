@@ -14,15 +14,19 @@ samples). Normal triggering on a rising edge through 128: on its own ramp, a boa
   marginal). It is printed, with the one-way delays if they are equal.
 The ADCs are turned off at the end, and the boards left in their 147 (reset) state.
 
-With --signal, a real signal instead: the same square wave (or any signal with clear edges, a few MHz or slower) into
-an input of each board through a T, with equal cables. The library sets the boards up; the input with the signal is
-found on each board (with the rolling trigger), and each board in turn triggers on it, on that input only. The edge
-is timed in both boards' events to a fraction of a sample (where it crosses the board's own midpoint, interpolated).
+With --signal, a real signal instead: the same square wave (or any signal with clear edges, a few MHz or slower,
+continuous or in bursts) into an input of each board through a T, with equal cables. The library sets the boards up
+(and calibrates the chain: calibratechain, printed); the input with the signal is found on each board (with the
+rolling trigger, or for bursts by triggering near the baseline), and each board in turn triggers on it, on that input
+only. Both boards' waveforms are timed against each other from their phases over the whole event (to about 0.02
+sample), and the edge in each to a fraction of a sample (where it crosses the board's own midpoint, interpolated).
 - The board that triggered has the edge at its trigger point (within a sample) in every event.
-- The other board's edge, minus the first's (each from its own trigger point), is the same in every event (a hop
-  caught a clock early or late would move it a whole sample). It is how far apart the two boards' traces are shown,
-  for a signal that reaches both at the same time: the hop's whole clocks, less the difference in the two boards'
-  sampling times and inputs.
+- The other board's waveform, minus the first's (each from its own trigger point), is the same in every event (a hop
+  caught a clock early or late would move it a whole sample), or with a continuous signal in 90% of them: firmware 39
+  arms the boards within about 2 clocks of each other, and a trigger in between is caught by one board and not the
+  other, which catches a later cycle (before 39 they armed 7.4 us apart, and mostly did). It is how far apart the two
+  boards' traces are, for a signal that reaches both at the same time: the time from one board's trigger to the other's.
+- The library moves the other board's trace by its hop delay (boardshift): the two must then be within 2 ns.
 - The two directions' offsets add up to minus the round trip, which doesn't depend on the boards' sampling times:
   it must be a whole number of samples (the test pattern gives 3).
 """
@@ -118,7 +122,8 @@ def signalchecks():
     ev = events(); cmd(102); time.sleep(0.25)
     if not all(ev): check(False, f'events with the rolling trigger: {[len(r) for r in ev]} bytes'); return
     span = lambda ev: min(max(x.max() - x.min() for x in chans(r)) for r in ev)
-    if span(ev) <= 40: # (a burst, between two: trigger on every channel near the baseline until an event has the signal)
+    burst = span(ev) <= 40
+    if burst: # (a burst, between two: trigger on every channel near the baseline until an event has the signal)
         base = int(np.mean([np.median(chans(r)[c]) for r in ev for c in range(4)]))
         setchannels(0, 15); setchannels(1, 15)
         for t in (base - 20, base + 20, base - 40, base + 40):
@@ -134,6 +139,8 @@ def signalchecks():
         sig.append(c); mids.append((lo + hi) / 2)
         check(hi - lo > 40, f'board {b}: a signal with a span of {hi - lo:.0f} counts (more than 40)')
     thr = int(round(sum(mids) / nb)); cmd(127, thr); time.sleep(0.02)
+    hop = d.hopdelay[1] if d.hopdelay else None
+    if hop is None: print('(the library didn\'t calibrate the chain: it needs firmware 32+)')
     off = {}; saved = {}
     for src in (1, 0):
         other = 1 - src
@@ -160,10 +167,15 @@ def signalchecks():
         check(at.max() - at.min() < 1.5, f'board {src}\'s edge at its trigger point: {at.min():+.2f} to {at.max():+.2f} samples from it')
         print(f'  the signal: {1000 / (8 * per):.4f} MHz; one edge each, interpolated: board {other}\'s minus board {src}\'s '
               f'{dd.mean():+.2f} samples (rms {dd.std():.2f}: a sharp edge can only be placed within a sample)')
-        check(dp.max() - dp.min() < 0.5, f'board {other}\'s waveform minus board {src}\'s, from their phases over the whole event, '
-              f'the same every time: {dp.mean():+.3f} samples ({8 * dp.mean():+.2f} ns), {dp.min():+.3f} to {dp.max():+.3f} (rms {dp.std():.3f})')
+        main = abs(dp - np.median(dp)) < 0.25; dm = dp[main] # (the events of the same moment in both; see below)
+        check(main.mean() >= (1 if burst else 0.9), f'board {other}\'s waveform minus board {src}\'s, from their phases over the whole '
+              f'event, the same in {main.sum()} of {len(dp)} events: {dm.mean():+.3f} samples ({8 * dm.mean():+.2f} ns), rms {dm.std():.3f}'
+              + ('' if main.all() else f' (the others {", ".join(f"{v:+.2f}" for v in dp[~main][:8])})'))
         print('    ' + '  '.join(f'{v:+.2f}:{c}' for v, c in zip(*np.unique(np.round(dp * 4) / 4, return_counts=True))) + '  (to 1/4 sample: events)')
-        off[src] = dp.mean()
+        off[src] = dm.mean()
+        if hop is not None:
+            res = (dm.mean() + hop) * 8
+            check(abs(res) < 2, f'the library moves board {other}\'s trace {hop:g} samples later (its hop delay): the two are then {res:+.2f} ns apart')
     if len(off) == 2:
         rt = -(off[0] + off[1])
         check(abs(rt - round(rt)) < 0.25, f'the round trip, from the two: {rt:.2f} samples, a whole number ({round(rt)})')
@@ -178,6 +190,8 @@ cmd(100); time.sleep(0.3); ser.reset_input_buffer()
 if signal:
     try:
         print('firmware', d.minfirmwareversion, '(the lowest of the boards)') # (not 147 here: it resets the gain relays)
+        for line in out.getvalue().splitlines():
+            if 'chain calibration' in line: print(line)
         signalchecks()
     finally:
         for b in range(nb): cmd(53, b); ask(147) # (normal settings again)

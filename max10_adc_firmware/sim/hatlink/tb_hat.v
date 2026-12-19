@@ -7,7 +7,7 @@
 // decoded: a burst of commands into the hat must reach the next board whole (firmware 38).
 `timescale 1ns/1ps
 module tb;
-	localparam VERSION = 38; // (147's answer)
+	localparam VERSION = 39; // (147's answer)
 	reg clk=0; always #10 clk=~clk;
 	integer errors=0;
 	task check(input [8*100-1:0] what, input integer cond); begin

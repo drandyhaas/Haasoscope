@@ -26,7 +26,7 @@ clock_in, clk_adc, pll_locked, displayin);
    output wire spare,debug3,debug4;
 	reg led1,led2,led3,led4;
 	reg io1,io2,io3,io4;
-  	output reg get_ext_data;
+  	output wire get_ext_data; // (the arm: get_ext_data_r, or arm_pulse for a board that isn't the last, v39)
 	input ext_data_ready;
 	parameter ram_width=12;//9 is 512 samples
 	input wire[ram_width-1:0] wraddress_triggerpoint;
@@ -217,6 +217,58 @@ clock_in, clk_adc, pll_locked, displayin);
     if (fwd_in && !fwd_done) begin if (fwd_n != 4'd15) fwd_n <= fwd_n + 4'd1; end
     else if (fwd_done && !fwd_in) fwd_n <= fwd_n - 4'd1;
   end
+  // The arm (100), v39. Each board passes the 100 on down the chain at 1.5 Mbaud, so it reaches each board a hop
+  // (7.4 us) after the one before, and a board's trigger goes to its neighbours whether they are armed or not: a board
+  // armed first could take a trigger that the others, not armed yet, missed, and they then took a later one. The
+  // boards' events were of different moments whenever a trigger came within about 7 us a hop of the arm (a signal of
+  // a MHz or so, nearly always). Now a board that isn't the last arms when the last one does: it follows its own copy
+  // of the 100 through processor_slave and its transmitter (sh_*, a model of their timing, exact to the clock), and
+  // counts from the clock that copy starts down the line, a hop's clocks for each board after the next. The last board
+  // arms as it decodes the 100, as every board did before; the next board's receiver sees a start bit within one of its
+  // ticks (4.2 clocks), so the boards arm within about 2 clocks of each other. A board that hasn't armed yet doesn't
+  // send its last event (WAITING): a request right after the 100 (through a hat, at once) would get the old one.
+  localparam TX_CLOCKS = 9'd367;  // the transmitter is busy 367 clocks a byte (11 ticks of BaudTickGen at 1.5 Mbaud)
+  localparam ARM_FIRST = 10'd342; // clocks from the 100's pop to the next board's arm, when that one is the last
+  localparam ARM_HOP = 10'd346;   // and from one board's pop to the next one's (sim/armsync)
+  reg [7:0] lastid=0;             // the last board's ID (20-29, 52)
+  wire [7:0] hops_after = (lastid > myid && myid < 8'd10) ? lastid - myid : 8'd0; // (boards after this one)
+  reg arm_req=0, arm_req_n=0;     // the main block passes on a 100 to arm by (read half a clock later, as fwd_ncd)
+  reg [2:0] sh_q=0; reg sh_send=0; reg [8:0] sh_t=0; // processor_slave's bytes waiting, its sending flag, and the
+  // transmitter's busy clocks left
+  reg arm_track=0; reg [2:0] arm_ahead=0; // following the 100 through the FIFO: the bytes ahead of it
+  reg [9:0] arm_cnt=0; reg [3:0] arm_hops=0; reg arm_pulse=0; reg [2:0] arm_settle=0;
+  reg [12:0] arm_age=0; // (how long the 100 has been followed: it goes in 7 bytes' time, 2.6k clocks, at most; past 8k,
+  // arm anyway, so a board can't wait for it for ever)
+  wire arm_wait = arm_track || arm_cnt!=0 || arm_pulse || arm_settle!=0; // (the arm hasn't reached the trigger logic)
+  wire fwd_rise = fwd_ncd && !fwd_prev; // (a byte passed on: processor_slave takes it at this edge, if it has room)
+  wire fwd_push = fwd_rise && sh_q!=3'd7;
+  wire sh_pop = !sh_send && sh_t==9'd0 && sh_q!=3'd0; // (and hands one to the transmitter)
+  always @(negedge clk) arm_req_n <= arm_req;
+  always @(posedge clk) begin
+    sh_send <= sh_pop;
+    if (sh_send) sh_t <= TX_CLOCKS; else if (sh_t != 9'd0) sh_t <= sh_t - 9'd1;
+    sh_q <= sh_q + {2'd0, fwd_push} - {2'd0, sh_pop};
+    arm_pulse <= 0;
+    if (arm_settle != 3'd0) arm_settle <= arm_settle - 3'd1;
+    if (arm_track) arm_age <= arm_age + 13'd1; else arm_age <= 0;
+    if (fwd_push && arm_req_n && !arm_wait) begin arm_track <= 1; arm_ahead <= sh_q - {2'd0, sh_pop}; end
+    else if (fwd_rise && arm_req_n && !arm_wait) begin arm_pulse <= 1; arm_settle <= 3'd4; end // (no room for the 100:
+    // the boards after this one won't get it, so arm now, as before v39, rather than send the last event again)
+    else if (arm_track && arm_age == 13'h1fff) begin arm_track <= 0; arm_pulse <= 1; arm_settle <= 3'd4; end
+    else if (arm_track && sh_pop) begin
+      if (arm_ahead == 3'd0) begin // the 100 goes to the transmitter: it starts at the next edge
+        arm_track <= 0; arm_cnt <= ARM_FIRST; arm_hops <= (hops_after > 8'd15) ? 4'd14 : hops_after[3:0] - 4'd1;
+      end
+      else arm_ahead <= arm_ahead - 3'd1;
+    end
+    if (arm_cnt == 10'd1) begin
+      if (arm_hops != 4'd0) begin arm_cnt <= ARM_HOP; arm_hops <= arm_hops - 4'd1; end
+      else begin arm_cnt <= 0; arm_pulse <= 1; arm_settle <= 3'd4; end
+    end
+    else if (arm_cnt != 10'd0) arm_cnt <= arm_cnt - 10'd1;
+  end
+  reg get_ext_data_r=0;
+  assign get_ext_data = get_ext_data_r | arm_pulse;
   reg hat_txpend=0; reg [7:0] hat_txbyte=0; // a reply byte the hat link hasn't sent yet
   reg slowev=0; // the main block is sending an event over slow USB2 (WRITE_USB_EXT*): its writer has the hat's pins
   reg hs_active=0; // the hat link is reading a command byte or sending a reply byte in slow mode: it has the pins
@@ -554,7 +606,8 @@ clock_in, clk_adc, pll_locked, displayin);
     case (state)
 	 
       READ: begin
-		  get_ext_data<=0;
+		  get_ext_data_r<=0;
+		  arm_req<=0;
 		  adcreset<=1;
 		  txStartR=0;
 		  getadcdata<=0;
@@ -625,6 +678,7 @@ clock_in, clk_adc, pll_locked, displayin);
 				end
 			end
 			else if (readdata > 19 && readdata < 30) begin // got character "20-29"
+				lastid=readdata-8'd20;
 				if (myid==(readdata-20)) begin
 					imthelast=1; // I'm the last one
 					outputclk=0;
@@ -697,6 +751,7 @@ clock_in, clk_adc, pll_locked, displayin);
 				newcomdata=1; //pass it on
 				if (bytesread<byteswanted) state=READMORE;
 				else begin
+					lastid=extradata[0];
 					if (myid==extradata[0]) begin
 						imthelast=1; // I'm the last one
 						outputclk=0;
@@ -781,8 +836,9 @@ clock_in, clk_adc, pll_locked, displayin);
 			end			
 			
 			else if (100==readdata) begin
-				//tell them all to prime the trigger
-				get_ext_data=1;
+				//tell them all to prime the trigger (one that isn't the last arms when the last one does: see arm_req)
+				if (hops_after==8'd0 || imthelast) get_ext_data_r=1;
+				else if (!arm_wait) arm_req=1;
 				comdata=readdata;
 				newcomdata=1; //pass it on
 				state=READ;
@@ -1150,7 +1206,7 @@ clock_in, clk_adc, pll_locked, displayin);
 				end
 				else begin
 					ioCountToSend = 1;
-					data[0]=38; // this is the firmware version (28: 147 also resets the gain relays, SPI writes queued, slow ADC readout fixed, ext trigger delays up to 31, 4-channel coincidence; 29: 121/122 clamp their whole argument, USB2 hat write line idle from power-up, spare pins locked; 30: idle state machines while the PLL is unlocked, safe state machines, cleaner clock crossings; 31: ADC data captured in the I/O registers, narrower counters, 9x9 lock-in multiplies, 156 clock check; 32: a command ends the wait for a trigger, lock-in over the event's samples in 3 ms with a checksum, 157 settings readback, arguments checked, the ADCs off at startup; 33: trigger board support removed (trigout[0] pulses on each trigger in noselftrig mode too), OLED columns updated with the trigger anywhere in memory and drawn as they're read out (1,282 fewer LEs), pong start screen, fast USB2 events handed over with a request/acknowledge toggle, fast USB2 registers next to their pins; 34: firmware updates over serial, 160-164, with the factory image kept as a fallback; 35: commands and replies over the USB2 hat as well, so a board with a hat needs no serial cable; 36: SIWU# held low for 250 ns and never while a byte is written to the hat, which lost a reply byte about every 50 million; built with the hat pins' load and OE# timed over two clocks, issue 87; 37: with averaging on, an acquisition's first sample is no longer a partial sum (a quarter of the signal at downsample 2), which it was in an event triggered at once; 38: a board that isn't the last takes bytes from its hat only as fast as it can pass them on down the chain (a burst of more than 8 lost bytes on the way), and an event of the whole sample memory is in order and whole (its first sample was overwritten by a newer one, and in 1 event in 2^downsample it was the newest))
+					data[0]=39; // this is the firmware version (28: 147 also resets the gain relays, SPI writes queued, slow ADC readout fixed, ext trigger delays up to 31, 4-channel coincidence; 29: 121/122 clamp their whole argument, USB2 hat write line idle from power-up, spare pins locked; 30: idle state machines while the PLL is unlocked, safe state machines, cleaner clock crossings; 31: ADC data captured in the I/O registers, narrower counters, 9x9 lock-in multiplies, 156 clock check; 32: a command ends the wait for a trigger, lock-in over the event's samples in 3 ms with a checksum, 157 settings readback, arguments checked, the ADCs off at startup; 33: trigger board support removed (trigout[0] pulses on each trigger in noselftrig mode too), OLED columns updated with the trigger anywhere in memory and drawn as they're read out (1,282 fewer LEs), pong start screen, fast USB2 events handed over with a request/acknowledge toggle, fast USB2 registers next to their pins; 34: firmware updates over serial, 160-164, with the factory image kept as a fallback; 35: commands and replies over the USB2 hat as well, so a board with a hat needs no serial cable; 36: SIWU# held low for 250 ns and never while a byte is written to the hat, which lost a reply byte about every 50 million; built with the hat pins' load and OE# timed over two clocks, issue 87; 37: with averaging on, an acquisition's first sample is no longer a partial sum (a quarter of the signal at downsample 2), which it was in an event triggered at once; 38: a board that isn't the last takes bytes from its hat only as fast as it can pass them on down the chain (a burst of more than 8 lost bytes on the way), and an event of the whole sample memory is in order and whole (its first sample was overwritten by a newer one, and in 1 event in 2^downsample it was the newest); 39: in a chain, every board arms when the last one does (each armed a hop, 7.4 us, after the one before, so a trigger then could be taken by some boards and not others, which took a later one), and doesn't send its last event for a request before it has armed)
 					state=WRITE1;
 				end
 				
@@ -1490,7 +1546,7 @@ clock_in, clk_adc, pll_locked, displayin);
 				rxpend=1;
 				state=READ;
 			end
-			else if (ext_data_ready) begin // can read out
+			else if (ext_data_ready && !arm_wait) begin // can read out (once armed: until then it's the last event)
 				SendCount= 0;
 				evsum=0;
 				timeoutcounter=0; // the readout gets its own timeout, however late in the wait the trigger came
@@ -1702,7 +1758,7 @@ clock_in, clk_adc, pll_locked, displayin);
 						else begin
 							if (autorearm) begin
 								//tell them all to prime the trigger
-								get_ext_data=1;
+								get_ext_data_r=1;
 							end
 							state=READ;
 						end
@@ -1789,7 +1845,7 @@ clock_in, clk_adc, pll_locked, displayin);
 					usb2counter = 0; // (times SIWU# in WRITE_USB_EXT5)
 					if (autorearm) begin
 						//tell them all to prime the trigger
-						get_ext_data=1;
+						get_ext_data_r=1;
 					end
 					state=WRITE_USB_EXT5;
 				end
@@ -1884,7 +1940,7 @@ clock_in, clk_adc, pll_locked, displayin);
         end else begin
           if (rearmaftercrc) begin
             //tell them all to prime the trigger (autorearm, deferred until the event checksum was sent)
-            get_ext_data=1;
+            get_ext_data_r=1;
             rearmaftercrc=0;
           end
           state = READ;

@@ -149,6 +149,8 @@ class Haasoscope():
         self.usbsern=[]
         self.usbserports=[] # (slow USB2: the serial port of each in usbser)
         self.hatlink=False # whether the commands go over the USB2 hats (self.ser is then a hatlink.HatLink)
+        self.chaincalibrate=True # (2+ boards) set each board's clock phase at init so the triggers between boards are timed the same every start-up (calibratechain)
+        self.hopdelay=None # (2+ boards, once calibratechain ran) hopdelay[b]: a trigger's delay between board b-1 and b, in samples (8 ns)
         self.texts = []
         self.setnumsamples(self.num_samples) # (the x values)
         self.ydata = []
@@ -658,6 +660,100 @@ class Haasoscope():
         self.activateboard(num_board-1) # (the last board active again, as getfirmwareversion left it)
         if self.minfirmwareversion>=25: bad += self.badadcs()
         return bad
+
+    def boardshift(self, board):
+        # How many samples (at this downsample) to move board's trace to the left, subtracted from its sample numbers.
+        # The board that triggers sends its trigger on to the others, which each take it a hop later (hopdelay[b]: from
+        # board b-1 to b, either way): their events start later, so a signal that reaches all the boards at once comes
+        # earlier in theirs. Once calibratechain has measured the hops, and the trigger channels are all on one board,
+        # the other boards' traces are moved to the right by the hops from it. With trigger channels on several boards it
+        # isn't known which one triggered (a signal that reaches them at once triggers each by itself): then none is
+        # moved. Without the calibration (one board, firmware before 32, or it failed): 11/8 sample a board, as before.
+        scale = pow(2,max(self.downsample,0)) # (downsample isn't less than 0 for xscaling)
+        if self.hopdelay is None: return (11.0*board/8.0)/scale
+        boards = set(num_board-1-c//num_chan_per_board for c in range(num_board*num_chan_per_board) if self.trigsactive[c])
+        if len(boards)!=1 or self.useexttrig or self.noselftrig: return 0.
+        src = boards.pop()
+        lo, hi = min(src,board), max(src,board)
+        return -sum(self.hopdelay[b] for b in range(lo+1,hi+1))/scale
+
+    def calibratechain(self):
+        # (2+ boards, firmware 32+) A trigger goes from board to board on each board's 125 MHz clock. Board b's PLL makes
+        # its clocks from the 50 MHz that board b-1 sends it, and its 125 MHz can lock in either of two phases, 4 ns
+        # apart (two and a half of its clocks to one at 50 MHz): so a hop took a clock more or less from one start-up to
+        # the next, and in one of the two phases, on the first pair of boards tried, a trigger came 0.25 ns from a clock
+        # edge. Here board b's clock phase is stepped through one 8 ns period (55: 0.1 ns a step, and only up), and at
+        # each ns the round trip of a trigger between boards b-1 and b is measured with the ADCs' test pattern (as in
+        # tests/chain_trigger_check.py): it changes by a clock where one way's trigger meets a clock edge. Board b is left
+        # in the middle of the wider of the two stretches between those, 2 ns or more from both: the same place at every
+        # start-up. Each way then takes about half the round trip (the two ways' paths differ a little): hopdelay[b].
+        # About a second. Returns whether it worked; if not, hopdelay stays None, and the phase is wherever it got to.
+        self.hopdelay = None
+        if num_board<2 or self.minfirmwareversion<32 or not self.chaincalibrate: return False
+        nc = num_board*num_chan_per_board
+        trigs = [bool(t) for t in self.trigsactive]
+        def trigboard(b): # only board b's channels trigger
+            for c in range(nc):
+                want = (num_board-1-c//num_chan_per_board)==b
+                if bool(self.trigsactive[c])!=want:
+                    self.ser.write(bytearray([130])); self.writefirmchan(c); self.trigsactive[c] = want
+        def value(b): # board b's channel 0, its middle sample, and the ramp's step; None if no event came
+            self.sendrequest(bytearray([153,b])); self.requesttime = time.time()
+            ev, logic = self.read_serial_checked(b)
+            if not ev: self.boarddeaf[b] = self.requesttime + self.boardwaitlimit(); return None
+            n = len(ev)//num_chan_per_board
+            x = np.frombuffer(ev[:n],dtype=np.uint8).astype(int)
+            steps = np.diff(x); steps = steps[(steps>0) & (steps<64)]
+            if len(steps)==0: return None
+            vals, counts = np.unique(steps, return_counts=True)
+            return x[n//2], int(vals[np.argmax(counts)])
+        def roundtrip(b): # boards b-1 and b, each way: their difference at the same sample, summed; None if it failed
+            d = []
+            for src, other in ((b-1,b), (b,b-1)):
+                trigboard(src)
+                self.ser.write(bytearray([100])); time.sleep(0.005)
+                vs, vo = value(src), value(other)
+                if vs is None or vo is None or vs[1]!=vo[1]: return None
+                d.append((vo[0]-vs[0]) % 256); step = vs[1]
+            r = ((d[0]+d[1]) % 256) // step
+            return r-256//step if r>128//step else r
+        def stepphase(b, n):
+            self.activateboard(b)
+            for i in range(0, n, 10): self.ser.write(bytearray([55]*min(10, n-i))); time.sleep(0.001)
+        ds = self.downsample
+        ok = True; hops = [0.]; t0 = time.time()
+        self.tellSPIsetup(10) # test pattern on
+        if ds!=0: self.telldownsample(0)
+        try:
+            for b in range(1, num_board):
+                rts = []
+                for k in range(8): # every ns through one 8 ns period
+                    rts.append(roundtrip(b))
+                    stepphase(b, 10)
+                if None in rts: print("chain calibration: board",b-1,"or",b,"sent no event"); ok = False; break
+                edges = [k+0.5 for k in range(8) if rts[k]!=rts[(k+1)%8]]
+                if len(set(rts))==1: # the two ways' edges together, within a ns: nothing to steer by
+                    hops.append(rts[0]/2.); continue
+                if len(edges)!=2:
+                    print("chain calibration: board",b,"round trips",rts,"- not two steps: left as it was"); hops.append(max(set(rts),key=rts.count)/2.); continue
+                t1, t2 = edges
+                mid = (t1+t2)/2. if t2-t1>=4 else ((t2+t1+8)/2.) % 8 # (the middle of the wider stretch)
+                stepphase(b, int(round(mid*10)))
+                rt = roundtrip(b)
+                want = rts[int(mid) % 8]
+                if rt!=want: print("chain calibration: board",b,"round trip",rt,"at its new phase, expected",want,"from",rts)
+                margin = min(abs(mid-t1), abs(mid-t2), 8-abs(mid-t1), 8-abs(mid-t2))
+                print("chain calibration: board",b,"clock phase +%.1f ns (round trips each ns: %s); a trigger takes %g samples each way, %.1f ns or more from a clock edge (%.1f s)"%(mid, [int(r) for r in rts], (rt if rt is not None else want)/2., margin-0.5, time.time()-t0))
+                hops.append((rt if rt is not None else want)/2.)
+        finally:
+            for c in range(nc):
+                if bool(self.trigsactive[c])!=trigs[c]:
+                    self.ser.write(bytearray([130])); self.writefirmchan(c); self.trigsactive[c] = trigs[c]
+            self.waitforboardidle()
+            self.tellSPIsetup(11) # test pattern off
+            if ds!=0: self.telldownsample(ds)
+        if ok: self.hopdelay = hops
+        return ok
 
     def badadcs(self):
         # (firmware 25+) With the ADCs' test pattern on, every channel shows a ramp: it rises by the same step every
@@ -1475,7 +1571,7 @@ class Haasoscope():
                     theydata4=np.concatenate([theydata[l],theydata[l+1],theydata[l+2],theydata[l+3]]) # concatenate the 4 lists
                     ydatanew=(127-theydata4)*(self.yscale/256.) # got to flip it, since it's a negative feedback op amp
                 else: # no oversampling
-                    xboardshift=(11.0*board/8.0)/pow(2,max(self.downsample,0)) # shift the board data to the right by this number of samples (to account for the readout delay) #downsample isn't less than 0 for xscaling
+                    xboardshift=self.boardshift(board) # (the delay of the trigger between the boards: see boardshift)
                     xdatanew = (self.xdata-xboardshift-self.num_samples/2.)*(1000.0*pow(2,max(self.downsample,0))/self.clkrate/self.xscaling) #downsample isn't less than 0 for xscaling
                     ydatanew=(127-theydata[l])*(self.yscale/256.) # got to flip it, since it's a negative feedback op amp
                     if self.ydatarefchan>=0: ydatanew -= (127-theydata[self.ydatarefchan])*(self.yscale/256.) # subtract the board's reference channel ydata from this channel's ydata
@@ -2376,7 +2472,7 @@ class Haasoscope():
                     # A dead worker means we can't read this cycle; raise so the GUI's
                     # timer handler stops acquisition cleanly instead of hard-exiting.
                     raise RuntimeError("could not send message to receiver "+str(bn)) from e
-                xboardshift=(11.0*bn/8.0)/pow(2,max(self.downsample,0)) # shift the board data to the right by this number of samples (to account for the readout delay) #downsample isn't less than 0 for xscaling
+                xboardshift=self.boardshift(bn) # (the delay of the trigger between the boards: see boardshift)
                 xdatanew = (self.xdata-xboardshift-self.num_samples/2.)*(1000.0*pow(2,max(self.downsample,0))/self.clkrate/self.xscaling) #downsample isn't less than 0 for xscaling
                 xdatanew = xdatanew[1:len(xdatanew)]
                 for l in range(num_chan_per_board): self.xydata[(num_board-1-bn)*num_chan_per_board+l][0]=xdatanew # for printing out or other analysis
@@ -2505,6 +2601,7 @@ class Haasoscope():
             self.setupi2c() # sets all ports to be outputs
             self.checksettings() # check the boards got the settings above (firmware 32+)
             self.checkboards() # and check they came up as set (over serial, so before USB2 is switched on)
+            self.calibratechain() # (2+ boards) the clock phases, so the triggers between them are timed the same every start-up
             if self.dofastusb and self.minfirmwareversion<=17:
                 print("firmware",self.minfirmwareversion,"can't do fast USB2 (it needs 18+): slow USB2")
                 self.fastusbtoslow(); self.openusbports()

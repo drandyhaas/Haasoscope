@@ -1,6 +1,6 @@
-# Haasoscope v24–v38 improvements
+# Haasoscope v24–v39 improvements
 
-In four days (December 15–18, 2026) the board's firmware went from v24 to v38, with the Python software alongside. A board with a USB2 hat now needs no serial cable and updates its own firmware, with the factory image kept as a fallback. Events read over serial are checksummed and the board's settings read back, so a lost or garbled byte no longer reaches the display or goes unnoticed.
+In five days (December 15–19, 2026) the board's firmware went from v24 to v39, with the Python software alongside. A board with a USB2 hat now needs no serial cable and updates its own firmware, with the factory image kept as a fallback. Events read over serial are checksummed and the board's settings read back, so a lost or garbled byte no longer reaches the display or goes unnoticed.
 
 | Key figure | |
 |---|---|
@@ -12,12 +12,12 @@ In four days (December 15–18, 2026) the board's firmware went from v24 to v38,
 
 ## Still open
 
-- **Issue 87:** in fast USB2 the hat's data pins and RD# miss the FT232H's setup time in timing analysis: RD# by 1.97 ns at the slow 85 °C corner and 1.17 ns at slow 0 °C, now that the model includes the board's traces, the hat clock's delay and the pins' loads (v38). The hat's reads and writes run clean on the bench, but for one case: while board 0 of a chain sends its clock on to board 1, a reply byte to its hat is lost about once in 5–10 minutes of full-rate commands (4 in 18.6 million answers, v38), and none with that output off (13.7 million). Each reply byte has its own WR# edge, and WR# is the output closest to missing setup; events, which hold WR# low across bytes, were clean (832 MB). RD# can't be fixed in firmware on this board. Next board revision: route the hat's clock to pin 90, a clock pin, with a short trace.
-- **Issue 90:** two chained boards, each with its own hat, pass every test script that takes `--boards=N`, a lost clock, firmware updates through the chain (over the hats and over serial), and the triggers between boards (about 12 ns a hop). Board 0 passes on the bytes it takes from its hat through an 8-byte FIFO; since v38 it takes them only as fast as it passes them on, so the software no longer paces them (below): a 128-byte burst to board 0's hat now goes in one write and reaches both boards.
-- The FPGA is 94% full (7,580 logic elements).
+- **Issue 87:** in fast USB2 the hat's data pins and RD# miss the FT232H's setup time in timing analysis: RD# by 1.95 ns at the slow 85 °C corner and 1.15 ns at slow 0 °C, now that the model includes the board's traces, the hat clock's delay and the pins' loads (v39). The hat's reads and writes run clean on the bench, but for one case: while board 0 of a chain sends its clock on to board 1, a reply byte to its hat is lost about once in 5–10 minutes of full-rate commands (4 in 18.6 million answers, v38), and none with that output off (13.7 million). Each reply byte has its own WR# edge, and WR# is the output closest to missing setup; events, which hold WR# low across bytes, were clean (832 MB). RD# can't be fixed in firmware on this board. Next board revision: route the hat's clock to pin 90, a clock pin, with a short trace.
+- **Issue 90:** two chained boards, each with its own hat, pass every test script that takes `--boards=N`, a lost clock, firmware updates through the chain (over the hats and over serial), and the triggers between boards, with the ADCs' test pattern and with a real signal through a T (v39: below). A continuous fast signal is still to be checked with v39, which arms the boards together. Board 0 passes on the bytes it takes from its hat through an 8-byte FIFO; since v38 it takes them only as fast as it passes them on, so the software no longer paces them (below): a 128-byte burst to board 0's hat now goes in one write and reaches both boards.
+- The FPGA is 96% full (7,752 logic elements).
 - The workarounds for v8 boards are checked only against a fake board: there's no v8 board on the bench.
 
-## Fifteen firmware versions
+## Sixteen firmware versions
 
 | Version | Headline |
 |---|---|
@@ -36,6 +36,7 @@ In four days (December 15–18, 2026) the board's firmware went from v24 to v38,
 | v36 | Hat flushes (SIWU#) to the datasheet |
 | v37 | Averaging's first sample right |
 | v38 | Whole-memory events in order; hat bytes paced by the chain |
+| v39 | Boards in a chain arm together |
 
 ## The USB2 hat runs the board on its own
 
@@ -102,9 +103,11 @@ Space freed by the mini-screen paid for updates and the hat link.
 | ADC data captured in the I/O cells | v31 | The ADC sampling point no longer moves between builds |
 | ADC data timing set to the middle of the window | software | From 1–1.5 ns of margin on one side to no bad samples within ±1.5 ns |
 | Hat timing constraints from the datasheet | v33 | Were 1 ns placeholders, with outputs missing by 3.2 ns; now short by 0.28 ns, at the slow 85 °C corner only (issue 87) |
-| Hat timing modelled with the board's traces, the hat clock's delay and the pins' loads | v36 | The analysis shows the real margins (RD# short by 1.94 ns at slow 85 °C, 1.97 in v38's build, issue 87); OE#, timed over its two clocks, passes with 15.5 ns to spare |
+| Hat timing modelled with the board's traces, the hat clock's delay and the pins' loads | v36 | The analysis shows the real margins (RD# short by 1.94 ns at slow 85 °C, 1.97 in v38's build and 1.95 in v39's, issue 87); OE#, timed over its two clocks, passes with 15.5 ns to spare |
 | Scoped timing constraints; clock-crossing fixes | v30 | Paths left untimed by mistake are now checked |
 | Build for the production chip (10M08SAE144C8G) | v34 | Same image and timing as the engineering-sample build; closes issue 92 |
+| Start of a downsampled acquisition registered a clock early | v39 | The 125 MHz domain's worst setup slack was −0.30 ns at slow 85 °C in v39's first build; now +0.72 ns |
+| Hold margin for the event memories' read | v39 | Their read clock is a mux in logic and arrives about 3 ns late; one build missed hold there by 0.06 ns at slow 0 °C. A minimum delay of 0.3 ns now asks for margin: worst hold +0.32 ns |
 
 ## The numbers on screen and on disk are right
 
@@ -118,6 +121,7 @@ Software fixes to the measurements themselves.
 | Calibrations with several boards | software | Each file was applied to another board's channels; existing files now work in any chain |
 | Commands through a chain | software, v38 | Board 0 passes each byte on at 1.5 Mbaud through an 8-byte FIFO, but took bytes from its hat at once: a burst of 8 commands or more lost most of them on the way to board 1, which then misread the rest. For v35–v37 the library writes at most 7 bytes in any 1 ms to the hat of a board that isn't the last; a 64-command burst now reaches every board, and events are as fast as before. v38 takes a byte from its hat only when the FIFO has room, so the library sends at full speed: on two boards a 128-byte burst goes in one write and reaches both, and board 0 takes commands at up to 73 kB/s instead of 2.7 |
 | Averaging's first sample | v37, software | With averaging on, an event triggered at once could start with a partial sum: a quarter of the signal at downsample 2, in 120 of 800 events on two boards with a noisy input; now 0 of 800. For older firmware, including v8 boards', the software shows sample 1's value there |
+| Triggers between chained boards | v39, software | Each board armed when the arm command reached it, 7.4 µs a hop after the one before, but passed triggers on regardless: with a fast continuous signal the boards caught different cycles, so their traces were offset by random whole periods. Now every board arms when the last one does, within 3 clocks in simulation, and doesn't answer for an event before it has armed. At start-up the software steps board 1's clock phase clear of the points where a trigger's hop gains or loses a clock (board 1's PLL locks in one of two phases, 4 ns apart, and in one the round trip was 2 samples, in the other 3). It then shifts each board's trace by its trigger's delay: a signal that reaches both boards at once is shown on both within 1.2 ns (it was 10.8 or 12.8 ns, depending on which board triggered). Checked with a 2 MHz signal through a T: the same offset in 100 of 100 events |
 | Whole-memory events | v38 | With all 8192 samples read, the acquisition's last memory write landed on the event's first or second sample, one sample newer than its last; in 1 event in 2^downsample its first sample was its newest. Now every event is whole and in order: simulated at 7 downsamplings, and the ADC timing check passes on two boards with every sample checked (v37 passed it only with the first two samples skipped) |
 
 ## Older boards work with this software
@@ -147,8 +151,8 @@ Fixes, cleanup and 14 test scripts.
 | GUI fixes | software | Persist no longer stops acquisition; the info panel runs; the USB2 box works with normal trigger; the controls show the real settings; no crashes from bad calibration files or missing decode support; unattended runs return exit codes |
 | Trigger board support removed | v33 | The trigger output is kept; the GUI and library are simpler |
 | Cleanup | software | Dead firmware and Python 2 files removed (the build is byte-identical); new `board_info.py`; install notes updated |
-| Test scripts in `software/tests` | tests | 14 of them: firmware, readout, lock-in, GUI, oversampling, host, clock, ADC timing, init, USB2, hat, hat stress, a lost clock and the triggers between boards, each printing OK or FAIL, and most of them on one board or a chain (`--boards=N`); plus simulations of the firmware updater, the hat link, the averaging and the sample memory's writes |
+| Test scripts in `software/tests` | tests | 14 of them: firmware, readout, lock-in, GUI, oversampling, host, clock, ADC timing, init, USB2, hat, hat stress, a lost clock and the triggers between boards, each printing OK or FAIL, and most of them on one board or a chain (`--boards=N`); plus simulations of the firmware updater, the hat link, the averaging, the sample memory's writes and the arm in a chain |
 
 ---
 
-Commits from 10703c3 on master, through v38 and the older-board workarounds. Measurements are from one board, or two chained, on the bench at room temperature.
+Commits from 10703c3 on master, through v39 and the older-board workarounds. Measurements are from one board, or two chained, on the bench at room temperature.

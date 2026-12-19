@@ -295,12 +295,16 @@ assign downsamplego = downsamplecounter[downsample2] || downsample2==0; // pay a
 // the count before. Acting on it then wrote a partial sum: one sample, shifted as if it were 2^downsample (a quarter
 // of the signal at downsample 2), which was the event's first sample when the trigger came at once (fixed in v37).
 reg dsgo;
+// (initgo: that cycle, INIT with startAcquisition2 at downsample 1+, worked out a clock ahead from the state the case
+// below leaves, startAcquisition1 and downsample, which the registers take at this edge: as dsgo's own term it was in
+// the 125 MHz paths into dout with the least slack, 0.3 ns short at 85 C in v39's first build)
+reg initgo=0;
 wire [ram_width-1:0] samplecount_next = samplecount + 1'b1; // (the count after this sample: 0 once the RAM is full)
 always @(posedge clk_flash) begin
 	nsmp2<=nsmp;//to pass timing
 	triggertype2<=triggertype;//to pass timing
 	downsample2<=downsample;//to pass timing
-	dsgo = downsamplego && !(state==INIT && startAcquisition2 && downsample2!=0);
+	dsgo = downsamplego && !initgo; // (initgo: state==INIT && startAcquisition2 && downsample2!=0)
 	
 	case (state)
 	INIT: begin // this is the beginning... wait for the go-ahead to start acquiring the pre-trigger samples
@@ -338,6 +342,7 @@ always @(posedge clk_flash) begin
 		end
 	end
 	endcase
+	initgo <= state==INIT && startAcquisition1 && downsample!=0; // (state is the next one here: see initgo)
 	
 	downsamplecounter=downsamplecounter+1;
 	if (highres) begin // doing highres mode (averaging over samples within each downsample)

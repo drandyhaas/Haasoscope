@@ -103,8 +103,8 @@ set_input_delay -clock { clk_50 } 1 [get_ports i2c_*]
 #   at the FT232H's pin after the chip's own clock, at which it samples (the FPGA's outputs take about 0.6 ns longer
 #   into 10 pF): an estimate, as the datasheet gives no load. Their own loads are in serial1.qsf (10 pF).
 # They were 1 ns placeholders, so the fitter didn't work for them, and then the datasheet's numbers with no load and no
-# board delays (the outputs missed setup by up to 0.28 ns at the slow 85 C corner). As it is modelled now (v38), RD#
-# misses setup by 1.97 ns at the slow 85 C corner and 1.17 ns at slow 0 C, the data pins by up to 1.94 and 1.14 ns,
+# board delays (the outputs missed setup by up to 0.28 ns at the slow 85 C corner). As it is modelled now (v39), RD#
+# misses setup by 1.95 ns at the slow 85 C corner and 1.15 ns at slow 0 C, the data pins by up to 2.07 and 1.29 ns,
 # WR# and SIWU# by up to 0.67 ns at 85 C (they pass at 0 C), and OE# passes (see its multicycle): issue 87. The board's
 # registers are placed next to their pins (serial1.qsf), but their clock comes from pin 134, which can't drive a
 # global clock, through about 3 ns of routing across the chip, and the pins are shared with the OLED (a mux).
@@ -227,7 +227,6 @@ set_false_path -from [get_registers {processor:inst|triggertot* processor:inst|r
 # oscillo's trigger address, written at the trigger, is read only after data_ready (two synchronizer stages later)
 set_false_path -from [get_registers {oscillo:inst1|wraddress_triggerpoint2*}] -to [get_registers {oscillo:inst1|wraddress_triggerpoint[*]}]
 # The OLED screen update: cosmetic, and its inputs hold for many cycles
-set_false_path -to [get_registers processor:inst|screencolumndata*]
 set_false_path -to [get_registers processor:inst|screenwren*]
 
 #ignore for now, don't understand it
@@ -265,6 +264,11 @@ set_multicycle_path -from [get_clocks {scanclk}] -to [get_clocks {clk_50}] -hold
 # Set Minimum Delay
 #**************************************************************
 
+# The event RAMs' read port runs on clk_rd, a mux in logic (clk, or usb_clk60 for fast USB2 reads, serialprocessor.v),
+# which reaches the RAMs about 3 ns after clk reaches the registers that set their read enable and addresses: those
+# paths' hold margin was under 0.2 ns, and in one build of v39 the read enable missed hold by 0.06 ns at slow 0 C (the
+# fitter, which fixes hold on all paths, came up short). Each asks for 0.3 ns more than it needs here.
+set_min_delay -from [get_registers {processor:inst|rden processor:inst|rdaddress_slow* processor:inst|rdadtwo_slow*}] -to [get_registers {lp_ram_dp*}] 0.3
 
 
 #**************************************************************
