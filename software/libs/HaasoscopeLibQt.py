@@ -1016,8 +1016,17 @@ class Haasoscope():
         self.notestate()
         if self.db: print("Trigger toggled for channel",tp)
 
+    autorearmnote = ("Trigger auto rearm isn't used with several boards: the software arms the trigger for each event,"
+                     " so that the boards all arm together")
     def toggleautorearm(self):
         #tell it to toggle the auto rearm of the tirgger after readout
+        if num_board>1 and not self.autorearm:
+            # In a chain the boards must arm together: firmware 39+ arms them all when the last one takes the 100 (before,
+            # a hop apart). With auto rearm each board would arm as its own event went out, milliseconds apart in a chain
+            # read one board after another, and a trigger in between would be caught by some boards and not by others,
+            # which would then show a later moment. So with several boards the software primes each event itself (100).
+            print(self.autorearmnote)
+            return
         self.ser.write(bytearray([139]))
         self.autorearm = not self.autorearm
         self.notestate()

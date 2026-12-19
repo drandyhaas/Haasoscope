@@ -175,6 +175,9 @@ class MainWindow(TemplateBaseClass):
                             ui.avgCheck, ui.risingedgeCheck, ui.totBox):
             ui.highresCheck.setChecked(bool(d.dohighres))
             ui.autorearmCheck.setChecked(bool(d.autorearm))
+            chain = HaasoscopeLibQt.num_board>1 # (the boards must arm together: see toggleautorearm)
+            ui.autorearmCheck.setEnabled(not chain or bool(d.autorearm))
+            if chain: ui.autorearmCheck.setToolTip(d.autorearmnote)
             ui.noselftrigCheck.setChecked(bool(d.noselftrig))
             ui.exttrigCheck.setChecked(bool(d.useexttrig))
             ui.logicCheck.setChecked(bool(d.dologicanalyzer))
@@ -378,6 +381,7 @@ class MainWindow(TemplateBaseClass):
         
     def autorearm(self):
         d.toggleautorearm()
+        if self.ui.autorearmCheck.isChecked()!=bool(d.autorearm): self.showboardstate() # (not with several boards)
 
     def noselftrig(self):
         d.donoselftrig()

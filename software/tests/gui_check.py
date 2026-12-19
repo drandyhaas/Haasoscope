@@ -3,7 +3,8 @@
 usage: python gui_check.py PORT [--boards=N] [--realupdate]
 
 - It starts with a busy USB2 port (the board's own serial port, already open by then: so no FT232H is opened), and a
-  -script that changes settings in the library (auto rearm on, time over threshold 50).
+  -script that changes settings in the library (auto rearm on, time over threshold 50). In a chain auto rearm is refused
+  (the boards must arm together, so the software arms each event), and its box is greyed out.
 - After startup the controls show the library's settings (offset level, highres, auto rearm, time over threshold, USB2).
 - Turning a channel's trigger off, hiding another channel and selecting the first again leaves its trigger off.
 - Oversampling and over-oversampling clicks on channels 0 and 1: the merged channels are hidden and stop triggering,
@@ -60,8 +61,14 @@ def exec_(app):
                                ('time over threshold', ui.totBox.value(), d.triggertimethresh),
                                ('USB2', ui.usb2Check.isChecked(), bool(d.dousb))]:
             check(box == lib, f'{name}: control shows {box}, library has {lib}')
-        check(d.autorearm and d.triggertimethresh == 50, 'the -script ran')
-        d.toggleautorearm(); win.showboardstate() # (auto rearm off again)
+        if nb == 1:
+            check(d.autorearm and d.triggertimethresh == 50, 'the -script ran')
+            d.toggleautorearm(); win.showboardstate() # (auto rearm off again)
+        else: # (a chain: the boards must arm together, so the software arms each event, and auto rearm is refused)
+            check(not d.autorearm and d.triggertimethresh == 50, 'the -script ran (its auto rearm refused: a chain)')
+            ui.autorearmCheck.setEnabled(True); ui.autorearmCheck.click() # (as if it could be clicked)
+            check(not d.autorearm and not ui.autorearmCheck.isChecked() and (win.showboardstate() or not ui.autorearmCheck.isEnabled()),
+                  f'a chain: auto rearm refused, the box unticked and greyed out ({ui.autorearmCheck.toolTip()[:40]}...)')
         print('channel triggers:')
         ui.chanBox.setValue(0); ui.trigchanonCheck.click() # channel 0: stop triggering on it
         ui.chanBox.setValue(1); ui.chanonCheck.click() # channel 1: hide it
