@@ -4,7 +4,7 @@ JedecChain;
 	DefaultMfr(6E);
 
 	P ActionCode(Cfg)
-		Device PartName(10M08SAE144ES) Path("G:/gitwork/master/Haasoscope/max10_adc_firmware/output_files/") File("serial1.sof") MfrSpec(OpMask(1));
+		Device PartName(10M08SAE144C8G) Path("output_files/") File("serial1.sof") MfrSpec(OpMask(1));
 
 ChainEnd;
 
