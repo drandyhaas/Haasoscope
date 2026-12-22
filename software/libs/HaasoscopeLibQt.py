@@ -2417,8 +2417,12 @@ class Haasoscope():
         tempc1,tempc2 = self.matchmeanandrms(self.adcbytes(self.ydata[c1]), self.adcbytes(self.ydata[c2]))
         ns=self.num_samples
         mergedsamps=np.empty(ns*2,dtype=np.int8)
-        mergedsamps[0:ns*2:2]=self.adcsamples(tempc2) # a little tricky which is 0 and which is 1 (i.e. which is sampled first!)
-        mergedsamps[1:ns*2:2]=self.adcsamples(tempc1)
+        # Which is sampled first: channels 2 and 3's ADC samples 4 ns after channels 0 and 1's. Since May 2021 (during
+        # firmware 18) the firmware passes its data through one more register, so a sample of c2's is stored with the
+        # sample of c1's that came 4 ns after it. Before, as on v8 boards, it's stored with the one 4 ns before it.
+        first,second = (tempc1,tempc2) if self.minfirmwareversion<18 else (tempc2,tempc1)
+        mergedsamps[0:ns*2:2]=self.adcsamples(first)
+        mergedsamps[1:ns*2:2]=self.adcsamples(second)
         self.ydata[c1]=mergedsamps[0:ns]
         self.ydata[c2]=mergedsamps[ns:ns*2]
     

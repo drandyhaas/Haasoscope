@@ -1,7 +1,7 @@
 """Checks of the library's workarounds for old firmware on a real v8 board (firmware 5): host_check.py has them against
 a fake one.
 
-usage: python old_firmware_check.py PORT
+usage: python old_firmware_check.py PORT [--signal]
 
 A lone board with firmware before 18, over serial (these boards have no checksum, settings readback or clock count, so
 most of the other tests need newer firmware; gui_check.py works too). The known signal is the ADCs' test pattern, a ramp
@@ -15,6 +15,9 @@ on all 4 channels.
 - Time over threshold counts samples, not ADC clocks (the flag bit); a command sent while the board waits for a trigger
   isn't lost; gain and oversampling switches all land (the port is read back); the lock-in amplitude matches the event's.
 - 8192 samples asked for: 4096 used. A run killed with modes changed: the next one puts them back.
+With --signal, a square wave of about 1 MHz and 1-3 V on channel 0, and nothing on channel 2:
+- Triggers come on the edge asked for, at the middle of the event to within a sample.
+- With channel 0 oversampled, every edge is a clean one: with its two ADCs' samples merged in the wrong order it zigzags.
 Turns the ADCs off at the end. (A crash note is kept in a file of this test's own, not the user's.)
 """
 import os, sys, time, io, contextlib, subprocess, tempfile
@@ -22,8 +25,8 @@ import numpy as np
 sw = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, sw); os.chdir(sw)
 import libs.HaasoscopeLibQt as H
-port = sys.argv[1]
-H.Haasoscope.statefile = sys.argv[3] if len(sys.argv) > 3 else os.path.join(tempfile.mkdtemp(), 'boardstate.json')
+signal = '--signal' in sys.argv; args = [a for a in sys.argv[1:] if a != '--signal']; port = args[0]
+H.Haasoscope.statefile = args[2] if len(args) > 2 else os.path.join(tempfile.mkdtemp(), 'boardstate.json')
 nfail = 0
 def check(ok, text):
     global nfail
@@ -48,7 +51,7 @@ def port_a(): # the gain (bits 0-3) and oversampling (4-5) switches
     r = d.readi2c(0x20, 0x14, 0); return None if r is None else r & 0x3f
 
 d, out = start()
-if len(sys.argv) > 2 and sys.argv[2] == 'crash': # (run by the crash check below) leave modes changed, and die
+if len(args) > 1 and args[1] == 'crash': # (run by the crash check below) leave modes changed, and die
     quiet(d.tellswitchgain, 1); quiet(d.toggletriggerchan, 2); quiet(d.togglelogicanalyzer)
     print(port_a(), flush=True); os._exit(3)
 if d.minfirmwareversion >= 18:
@@ -127,6 +130,29 @@ try:
         want = np.hypot((a[k] * b[k]).sum(), (a[k] * b[k - shift]).sum()) / len(k)
         check(abs(d.lockinamp - want) < 0.01 * want, f'shift {shift}: amplitude {d.lockinamp:.1f} (from the event {want:.1f})')
     quiet(d.telllockinnumtoshift, 0)
+
+    if signal:
+        print('the square wave on channel 0:'); ramp(False); quiet(d.telldownsample, 0); samples(512); time.sleep(0.05)
+        y = 255 - event()[0]; lo, hi = np.percentile(y, 10), np.percentile(y, 90); mid = int((lo + hi) / 2)
+        check(hi - lo > 25, f'it is there: codes {lo:.0f} to {hi:.0f}')
+        quiet(d.settriggerthresh, mid); quiet(d.tellrolltrig, False)
+        for t, name in ((1, 'falling'), (0, 'rising')):
+            quiet(d.settriggertype, t); time.sleep(0.02); at = []; got = 0
+            for i in range(20):
+                e = event()
+                if e is None: continue
+                up = 255 - e[0] >= mid; k = np.nonzero(up[1:] != up[:-1])[0]
+                if len(k): k = k[np.argmin(abs(k - 256))]; at.append(k); got += up[k + 1] == (t == 0)
+            check(got == 20 and np.ptp(at) <= 1 and abs(np.mean(at) - 256) < 3, f'trigger on its {name} edge: {got} of 20 events, at samples {min(at, default=None)}-{max(at, default=None)}')
+        quiet(d.settriggertype, 1); quiet(d.tellrolltrig, True)
+        quiet(d.oversamp, 0); time.sleep(0.3); quiet(d.getchannels); n = clean = 0
+        for i in range(20):
+            d.timedout = False; quiet(d.getchannels)
+            if d.timedout: continue
+            v = d.xydata[0][1]; big = np.diff(v); big = np.where(abs(big) > np.ptp(v) / 10, np.sign(big), 0)
+            n += 1; clean += not (big[1:] * big[:-1] < 0).any() # (no big step straight back)
+        check(n >= 18 and clean == n, f'channel 0 oversampled: clean edges in {clean} of {n} events')
+        quiet(d.oversamp, 0)
 finally: # (averaging back on, as cleanup expects to turn it off)
     ramp(False)
     if not d.dohighres: quiet(d.togglehighres)
