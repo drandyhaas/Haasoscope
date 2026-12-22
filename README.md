@@ -12,6 +12,10 @@ A changelog for the python code is here: https://docs.google.com/document/d/18tj
 
 ## Programming a new board
 
+**This is for v9 boards only. Don't write this firmware to a v8 board** (firmware 5, or anything below 15:
+`python software/board_info.py -p PORT` shows it). Its FPGA pins are wired differently, clock and trigger among them. v8
+boards can't be updated over USB, and the software works with the firmware they have.
+
 A new board (or one with firmware older than 34) needs its FPGA's flash written once over JTAG, with a USB-Blaster on
 the board's JTAG header. After that, update it over USB with the software's File > Update firmware (or
 `software/update_firmware.py`; see [software/commands.md](software/commands.md)).

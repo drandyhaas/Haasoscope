@@ -2188,20 +2188,23 @@ class Haasoscope():
     verifyoldevents = True # (firmware <25, over serial) read each event twice, and use it when the copies agree: see read_serial_plain
     def read_serial_plain(self,board,request):
         # Read one event asked for with request (51 or 10+board: firmware <25, with no checksum), and its logic
-        # analyzer bytes if on. Returns (event bytes, logic analyzer bytes): short ones if they didn't all come, or two
-        # empty byte strings if no two copies agreed.
+        # analyzer bytes if on. Returns (event bytes, logic analyzer bytes), or two empty byte strings if nothing came (no
+        # trigger yet) or no two copies agreed. When an event is read only once (see below) they can be short.
         # Over serial, bytes get lost or garbled now and then (see read_serial_checked), and without a checksum nothing
         # would catch it. But these boards keep an event until the trigger is primed again (100), and send the same
         # one each time they're asked: so with verifyoldevents ask for it again, and use it when two copies agree; if
         # they don't, ask again (up to serialretries times). Not with autorearm, which primes the trigger again as the
         # event goes out, nor with the lock-in, whose bytes (sent first) getlockindata reads. The first byte (channel 0's
-        # sample 0) isn't compared: the first copy after a prime has a stale one (see getdata).
+        # sample 0) isn't compared: the first copy after a prime has a stale one (see getdata). A first copy that comes
+        # short lost bytes on the way, so there is an event: ask for it again too. (Only an empty one may mean no trigger.)
         nev = int(self.num_bytes)
         nlogic = int(self.num_bytes/num_chan_per_board) if self.dologicanalyzer else 0
         n = nev+nlogic
         r = self.read_serial_exact(n, wait=self.acquiretime())
-        if len(r)<n or not self.verifyoldevents or self.autorearm or self.dolockin: return r[:nev], r[nev:]
-        copies = [r]
+        if len(r)==0 or not self.verifyoldevents or self.autorearm or self.dolockin: return r[:nev], r[nev:]
+        copies = []
+        if len(r)==n: copies.append(r)
+        else: self.drain_serial(self.serialidle)
         for attempt in range(self.serialretries+1):
             self.sendrequest(request)
             c = self.read_serial_exact(n, self.serialidle)
@@ -2322,10 +2325,13 @@ class Haasoscope():
                 # Before firmware 26 the first byte of an event (serial or slow USB2) went out before the board's RAM had
                 # its value: channel 0's sample 0 is the value read last, from before. Show the next sample's instead.
                 self.ydata[0] = self.ydata[0].copy(); self.ydata[0][0] = self.ydata[0][1]
-            if self.minfirmwareversion<37 and self.dohighres and self.downsample>0:
+            wholeram = self.num_samples*pow(2,sendincrement) >= pow(2,self.boardramwidth())
+            if self.downsample>0 and ((self.minfirmwareversion<37 and self.dohighres) or (self.minfirmwareversion<18 and wholeram)):
                 # Before firmware 37, with averaging on, an acquisition's first sample could be a partial sum (one
                 # sample, shifted as if it were 2^downsample of them: a quarter of the signal at downsample 2), and it's
-                # the event's sample 0 when the trigger came at once. Show each channel's sample 1 there instead.
+                # the event's sample 0 when the trigger came at once. And v8 boards (firmware 5), when all the samples
+                # they record are read, have one from just after the event's end in every channel's sample 0 (the
+                # acquisition's last write went there), averaging or not. Show each channel's sample 1 there instead.
                 for c in range(num_chan_per_board): self.ydata[c] = self.ydata[c].copy(); self.ydata[c][0] = self.ydata[c][1]
             if self.checkfastusbwriting and (rsltslow is None or len(rsltslow)<self.num_bytes):
                 print("fast USB2 cross-check: no whole serial copy of the event (",0 if rsltslow is None else len(rsltslow),"bytes)")

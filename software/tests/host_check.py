@@ -234,8 +234,8 @@ class Copies(FakeSer): # a board that sends the copies of an event in turn, one 
         for r in (10, 51, 153): self.answers[r] = lambda: self.copies.pop(0) if self.copies else b''
 def event(n, seed, first=0):
     e = bytearray(np.random.default_rng(seed).integers(0, 256, n, dtype=np.uint8)); e[0] = first; return bytes(e)
-def readevent(copies, autorearm=False, fw=5, highres=False, ds=2):
-    d = scope(fw); d.ser = Copies(copies); d.autorearm = autorearm; d.dousb = False; d.timedout = False
+def readevent(copies, autorearm=False, fw=5, highres=False, ds=2, ns=512):
+    d = scope(fw); d.setnumsamples(ns); d.ser = Copies(copies); d.autorearm = autorearm; d.dousb = False; d.timedout = False
     d.dohighres = highres; d.downsample = ds
     with contextlib.redirect_stdout(io.StringIO()): d.getdata(0)
     return d
@@ -248,6 +248,11 @@ check(int(d.ydata[0][0]) == int(d.ydata[0][1]), "  and channel 0's stale sample 
 d = readevent([good, bad, event(2048, 1, 9)])
 check(not d.timedout and d.ser.written.count(bytes([10])) == 3 and d.nretries == 1,
       f'  a garbled copy: asked a third time, and the two that agree used ({d.ser.written.count(bytes([10]))} requests)')
+d = readevent([good[:2000], good, good])
+check(not d.timedout and d.ser.written.count(bytes([10])) == 3 and bytes(d.ydata[1].view(np.uint8)) == good[512:1024],
+      f'  the first copy short (bytes lost): asked again, and the two that agree used ({d.ser.written.count(bytes([10]))} requests)')
+d = readevent([b'', good, good])
+check(d.timedout and d.ser.written.count(bytes([10])) == 1, '  no bytes at all (no trigger yet): not asked again')
 d = readevent([good] + [event(2048, s) for s in range(2, 9)])
 check(d.timedout, '  no two copies agree: the event is dropped')
 d = readevent([bad, good], autorearm=True)
@@ -263,6 +268,12 @@ for fw, hr, ds, fixed in ((36, True, 2, True), (37, True, 2, False), (36, False,
     check(not d.timedout and first == want and all(good[c * 512] != good[c * 512 + 1] for c in range(4)),
           f'  firmware {fw}, averaging {"on" if hr else "off"}, downsample {ds}: every channel\'s sample 0 '
           + ('replaced by its sample 1 (a partial sum before 37)' if fixed else 'kept'))
+for fw, ns, ds, fixed in ((5, 4096, 1, True), (5, 4096, 0, False), (5, 512, 2, False), (18, 4096, 2, False)):
+    e = event(4 * ns, 3, 7); d = readevent([e, e], fw=fw, ds=ds, ns=ns)
+    first = [int(d.ydata[c].view(np.uint8)[0]) for c in range(1, 4)]
+    check(not d.timedout and first == [e[c * ns + fixed] for c in range(1, 4)] and all(e[c * ns] != e[c * ns + 1] for c in range(1, 4)),
+          f'  firmware {fw}, averaging off, {ns} samples, downsample {ds}: channels 1-3\'s sample 0 '
+          + ('replaced by their sample 1 (all it records: from after the event\'s end)' if fixed else 'kept'))
 
 d = scope(30); waited = []
 d.ser = L.HoldingPort(d.ser, d); d.waitforboardidle = lambda: (waited.append(1), d.boarddeaf.clear())

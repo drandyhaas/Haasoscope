@@ -3,10 +3,11 @@
 The board's flash holds two configuration images. Image 0, the factory image, is written only over JTAG (the
 dual-image max10_adc_firmware/output_files/serial1.pof). Image 1 is what updates replace
 (output_files/serial1_cfm1_auto.rpd, made with it). Power-ups load image 0, which boots image 1 when the update marker
-is set. update() clears the marker, writes image 1 and reads it back, boots it, and sets the marker again only once the
-new image has loaded and answers. So an image that doesn't load never becomes the one power-ups use, and if image 1 is
-bad the chip goes back to image 0 by itself. A cancelled or failed update leaves the board on its factory firmware from
-the next power-up.
+is set. (That firmware is for v9 boards. v8 boards, firmware 5, have other wiring: never put it on one.) update()
+clears the marker, writes image 1 and reads it back, boots it, and sets the marker again only once the new image has
+loaded and answers. So an image that doesn't load never becomes the one power-ups use, and if image 1 is bad the chip
+goes back to image 0 by itself. A cancelled or failed update leaves the board on its factory firmware from the next
+power-up.
 
 Works on a pyserial port (or anything with write, read, timeout and reset_input_buffer), for the library
 (HaasoscopeLibQt.updatefirmware), the GUI's "Update firmware" and update_firmware.py. With firmware 35+ that can be
@@ -16,6 +17,7 @@ import os, time
 import numpy as np
 
 IMAGE1, IMAGE0, IMAGEWORDS, NWORDS = 8192, 44032, 35840, 79872 # flash word addresses (32-bit words)
+FIRSTV9 = 15 # boards with firmware before this are v8 boards (or older): max10_adc_firmware isn't for them
 MARKER = 0x48415353
 MSM = {0b0010: "image 0", 0b0100: "image 1", 0b0101: "image 0, because image 1 failed to load",
        0b0011: "image 1, because image 0 failed to load"}
@@ -171,7 +173,8 @@ def updateboard(ser, nboards, board, data, progress=None, log=print, rebooted=No
     f = Flash(ser, board, log)
     s = f.status()
     if s is None: raise UpdateError("board %d doesn't answer the updater's status (160): it needs firmware 34+, "
-                                    "flashed once over JTAG (max10_adc_firmware/output_files/serial1.pof)" % board)
+                                    "flashed once over JTAG (max10_adc_firmware/output_files/serial1.pof, for v9 "
+                                    "boards only: NOT for v8 boards, firmware 5, which can't be updated)" % board)
     log("board %d: %s" % (board, describe(s)))
     if not s['started']: raise UpdateError("board %d: the updater hasn't started" % board)
     head = f.read(IMAGE0, 3)

@@ -15,7 +15,7 @@ In five days (December 15–19, 2026) the board's firmware went from v24 to v39,
 - **Issue 87:** in fast USB2 the hat's data pins and RD# miss the FT232H's setup time in timing analysis: RD# by 1.95 ns at the slow 85 °C corner and 1.15 ns at slow 0 °C, now that the model includes the board's traces, the hat clock's delay and the pins' loads (v39). The hat's reads and writes run clean on the bench, but for one case: while board 0 of a chain sends its clock on to board 1, a reply byte to its hat is lost about once in 5–10 minutes of full-rate commands (4 in 18.6 million answers, v38), and none with that output off (13.7 million). Each reply byte has its own WR# edge, and WR# is the output closest to missing setup; events, which hold WR# low across bytes, were clean (832 MB). RD# can't be fixed in firmware on this board. Next board revision: route the hat's clock to pin 90, a clock pin, with a short trace.
 - **Issues 93–95** (issue 90, closed): two chained boards, each with its own hat, pass every test script that takes `--boards=N`, a lost clock, firmware updates through the chain (over the hats and over serial), and the triggers between boards, with the ADCs' test pattern and with a real signal through a T (v39: below). With a continuous 2 MHz signal, 2–3% of events still catch different cycles on the two boards: a trigger that comes in the few clocks between their arms (#94). The traces are shifted only when one board's channels trigger (#93), and the clock phase is calibrated only at start-up (#95). Board 0 passes on the bytes it takes from its hat through an 8-byte FIFO; since v38 it takes them only as fast as it passes them on, so the software no longer paces them (below): a 128-byte burst to board 0's hat now goes in one write and reaches both boards.
 - The FPGA is 96% full (7,752 logic elements).
-- The workarounds for v8 boards are checked only against a fake board: there's no v8 board on the bench.
+- v8 boards: checked on one board, on its own, over serial (Dec 22: below). A real signal, the trigger inputs, a USB2 hat and a chain of them haven't been.
 
 ## Sixteen firmware versions
 
@@ -126,7 +126,7 @@ Software fixes to the measurements themselves.
 
 ## Older boards work with this software
 
-v8 boards (firmware 5) and v9 boards with their first firmware can't be updated over USB, so the software works around what their firmware lacks. These are checked only against a fake board in `host_check.py`.
+v8 boards (firmware 5) and v9 boards with their first firmware can't be updated over USB, so the software works around what their firmware lacks. These are checked against a fake board in `host_check.py`, and most of them on a real v8 board with `old_firmware_check.py`. v8 boards are wired differently: the firmware in `max10_adc_firmware` is for v9 boards only, and the GUI, `board_info.py` and the README now say so.
 
 | Change | Firmware | Gain |
 |---|---|---|
@@ -136,7 +136,9 @@ v8 boards (firmware 5) and v9 boards with their first firmware can't be updated 
 | Commands the board doesn't have aren't sent | <18–21 | The GUI showed modes the board ignored, and an external-trigger delay's argument would have been taken as a command |
 | ADCs left at their default data timing | <31 | The new timing was measured only with v31+'s I/O-register capture |
 | Each serial event read twice, used when two copies agree | <25 | No checksum before v25: garbled events (1–3% over the serial chip) are now dropped instead of shown |
+| An event whose first copy lost bytes asked for again | <25 | It was dropped: 3% of 512-sample events on a v8 board, 10�14% of 4096-sample ones; now 0 of 400 |
 | Channel 0's stale first sample replaced | <26 | It held the previous event's value |
+| Every channel's first sample replaced when all 4096 are read, downsampled | <18 | It came from just after the event's end, in every event (with averaging off; with it on, it was replaced already) |
 | Commands held while a board may wait for a trigger | <32 | A setting changed in Normal mode with no trigger was dropped |
 | I2C writes sent twice; gain port read back | <27 | A write that met an LED update was lost, leaving a relay unswitched |
 | Modes noted, and turned back after a crash | <20 | Their 147 doesn't reset the modes: after a crash, toggles went the wrong way until a power cycle |

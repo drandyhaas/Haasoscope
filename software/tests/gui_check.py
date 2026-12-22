@@ -14,7 +14,8 @@ usage: python gui_check.py PORT [--boards=N] [--realupdate]
   only) changes nothing in the file.
 - File > Update firmware (with the flash writing stood in for, and the dialogs answered): it pauses acquisition, keeps
   the timers off the serial port while it runs, shows the progress, and then the outcome (done, or the error), and
-  leaves the run button off (the boards need init again). With firmware before 34 it only says what's needed.
+  leaves the run button off (the boards need init again). With firmware before 34 it only says what's needed (and
+  before 15, a v8 board, that it can't be updated).
 - The once-a-second info panel updates; after a (simulated) serial error the GUI quits with exit code 1.
 Only serial readout: USB2 ports are not opened. With --boards=N, a chain of N boards on the first board's serial port
 (the GUI's -bN). With --realupdate, File > Update firmware really writes max10_adc_firmware/output_files'
@@ -167,6 +168,8 @@ def exec_(app):
             d.updatefirmware = failing
             ui.actionUpdate_firmware.trigger()
             check(any(k == 'w' and 'a test failure' in t for k, t in seen) and not win._busy, f'a failed update: the error shown {seen[-1:]}')
+        elif d.minfirmwareversion < 15: # (a v8 board: the v9 boards' firmware mustn't be offered)
+            check(not calls and any(k == 'i' and 'v8' in t and '.pof' not in t for k, t in seen), f'firmware {d.minfirmwareversion}: says a v8 board can\'t be updated: {seen}')
         elif d.minfirmwareversion < 34:
             check(not calls and any(k == 'i' and 'firmware 34' in t for k, t in seen), f'firmware {d.minfirmwareversion}: only says what is needed: {seen}')
         else:

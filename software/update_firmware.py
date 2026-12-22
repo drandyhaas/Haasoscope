@@ -11,8 +11,9 @@ usage: python update_firmware.py [PORT] [--rpd FILE] [--boards N] [--status] [--
   --factory   clear the update marker and reboot into the factory image (image 0)
 
 The GUI's File > Update firmware does the same as this with no options. See libs/firmwareupdate.py for how it works,
-and commands.md (160-164). Boards with firmware before 34 need the dual-image
-max10_adc_firmware/output_files/serial1.pof flashed once over JTAG.
+and commands.md (160-164). v9 boards with firmware before 34 need the dual-image
+max10_adc_firmware/output_files/serial1.pof flashed once over JTAG (see the README). It's not for v8 boards (firmware 5):
+their wiring is different, and they can't be updated.
 """
 import sys, os, time, argparse
 from serial import Serial

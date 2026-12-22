@@ -317,10 +317,14 @@ class MainWindow(TemplateBaseClass):
         mb = QtWidgets.QMessageBox
         if d.serport=="" or not hasattr(d,'ser'):
             mb.information(self, "Update firmware", "No board is connected."); return
+        if d.minfirmwareversion<firmwareupdate.FIRSTV9: # (don't send them to the v9 boards' firmware: other wiring)
+            mb.information(self, "Update firmware", "A board has firmware %d, a v8 board's. It can't be updated: this "
+                "software's firmware is only for v9 boards, whose wiring is different, and must not be put on a v8 board. "
+                "This software works with the firmware it has." % d.minfirmwareversion); return
         if d.minfirmwareversion<34:
             mb.information(self, "Update firmware", "The boards have firmware %d. Updates need firmware "
-                "34 or later, flashed once over JTAG: max10_adc_firmware/output_files/serial1.pof (see commands.md)."
-                % d.minfirmwareversion); return
+                "34 or later, flashed once over JTAG: max10_adc_firmware/output_files/serial1.pof (for v9 boards; see "
+                "the README)." % d.minfirmwareversion); return
         rpd = firmwareupdate.DEFAULT_RPD
         if not os.path.exists(rpd):
             rpd, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Firmware image", here, "Firmware images (*_cfm1_auto.rpd);;All files (*)")

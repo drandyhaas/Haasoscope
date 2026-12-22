@@ -27,10 +27,12 @@ else: send(0, 20 + n - 1)
 time.sleep(0.05)
 ser.reset_input_buffer()
 
-def makeactive(): send(53, b) # (firmware 17+; older firmware: 30+board)
+def makeactive(): send(30 + b) if b < 10 else send(53, b) # (53 is firmware 17+; before, its argument would set the board's ID)
 makeactive()
 r = ask(147); version = r[0] if r else None
-print(f'board {b}: firmware version', version if version is not None else 'no answer (firmware older than 8, or no board)')
+print(f'board {b}: firmware version', version if version is not None else 'no answer (firmware older than 5, or no board)')
+v8 = version is None or version < 15 # (a v8 board, or older: no switches, and the v9 boards' firmware isn't for it)
+if version is not None and v8: print(f"board {b}: a v8 board: never write the v9 boards' firmware (max10_adc_firmware) to it")
 
 makeactive(); r = ask(142, nbytes=8)
 print(f'board {b}: unique ID', r.hex() if len(r) == 8 else f'(got {len(r)} of 8 bytes)')
@@ -51,8 +53,10 @@ commands = [
     [136, 2, 0x20, 0x00, 0x00, 0, 200], # I/O expander 1 port A: outputs (gain and oversampling switches)
     [136, 2, 0x20, 0x01, 0x00, 0, 200], # I/O expander 1 port B: outputs
     [136, 2, 0x21, 0x00, 0x00, 0, 200], # I/O expander 2 port A: outputs (LEDs)
+] + ([] if v8 else [
     [136, 2, 0x21, 0x01, 0xff, 0, 200], # I/O expander 2 port B: inputs (the switches)
     [136, 2, 0x21, 0x0d, 0xff, 0, 200], # I/O expander 2 port B: pull-up resistors on
+]) + [
     [136, 2, 0x20, 0x12, 0xf0, 0, 200], # I/O expander 1 port A value
     [136, 2, 0x20, 0x13, 0x0f, 0, 200], # I/O expander 1 port B value (turns on the ADCs)
     [136, 2, 0x21, 0x12, 0x00, 0, 200], # I/O expander 2 port A value
@@ -68,7 +72,8 @@ ser.reset_input_buffer()
 
 # the switches are on I/O expander 2 port B; a read sends back the byte the previous read got, so read twice
 makeactive(); ask(146, 0x21, 0x13, b); time.sleep(0.01); makeactive(); r = ask(146, 0x21, 0x13, b)
-if r:
+if v8: print(f'board {b}: no gain and termination switches to read (v9 boards have them)')
+elif r:
     sw = r[0]
     print(f'board {b}: switches {sw:08b}:',
           ', '.join(f'ch{c} {"1M" if sw >> c & 1 else "50"} Ohm' for c in range(4)) + ';',
@@ -76,7 +81,7 @@ if r:
 else: print(f'board {b}: no switch data')
 
 send(101); time.sleep(0.05) # rolling trigger, so there is an event even with no signal
-ser.reset_input_buffer(); send(100); time.sleep(0.3); send(51, b) # (firmware 17+; older firmware: 10+board)
+ser.reset_input_buffer(); send(100); time.sleep(0.3); send(10 + b) if b < 10 else send(51, b) # (51 is firmware 17+)
 r = ser.read(4 * nsamples)
 if len(r) == 4 * nsamples:
     for c in range(4): print(f'board {b}: event ch{c}:', list(r[c * nsamples:(c + 1) * nsamples]))
